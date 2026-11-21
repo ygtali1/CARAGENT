@@ -9,13 +9,13 @@ Başlangıç verisi **Lemon Manuals / Toyota Corolla LE / 2024 / Repair and Diag
 
 ## Hızlı başlangıç — Windows / PyCharm
 
-1. Docker Desktop'ı açın.
+1. Docker Desktop'ı açın. Lemon'dan indirilen Corolla LE 2024 `.zip` dosyasını `data/2024 Toyota Corolla LE/` klasörüne çıkarın (`index.html` ve `pages/` bu klasörde olmalı). Bu klasör repoya eklenmez.
 2. PyCharm → Settings → Project → Python Interpreter alanında proje ortamını seçin: `C:\dev\CARAGENT\.venv\Scripts\python.exe`. Python sürümü 3.12 olmalı. `environment.yml` veya kurulum `.exe` dosyası interpreter değildir.
 3. Proje terminalinde aşağıdaki komutları çalıştırın:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe main.py setup --pages 12
+.\.venv\Scripts\python.exe main.py setup
 .\.venv\Scripts\python.exe main.py enable-llm
 .\.venv\Scripts\python.exe main.py serve
 ```
@@ -28,7 +28,9 @@ görülebilir. Retrieval sırası full-text/semantic kategori araması, typed en
 ilişki kanıtı ve kaynak deduplikasyonudur. Ollama yalnız bu güncel kanıt paketinden Türkçe yanıt
 üretir; geçersiz veya kaynaksız citation kabul edilmez.
 
-Alternatif kurulum: `powershell -ExecutionPolicy Bypass -File scripts/setup.ps1 -Pages 12`. Bu betik mevcut venv'i kullanır; venv oluşturmaz.
+`setup` klasördeki tüm makaleleri (~34 bin) Neo4j'ye yazar ve uzun sürer; hızlı deneme için `setup --limit 12` ilk 12 makaleyle yetinir.
+
+Alternatif kurulum: `powershell -ExecutionPolicy Bypass -File scripts/setup.ps1 -Limit 12` (`-Limit` verilmezse tüm klasör). Bu betik mevcut venv'i kullanır; venv oluşturmaz.
 
 Bağımlılık listesi proje kökündeki `requirements.txt` içindedir; paketler `.venv\Lib\site-packages` içine kurulur. Conda gerekli değildir.
 
@@ -73,15 +75,18 @@ RETURN p LIMIT 50;
 
 ## Başka Toyota kılavuzları eklemek
 
-Toyota Corolla LE 2024 araç kökünün altındaki tüm erişilebilir Lemon bölümlerini parse etmek için `--all` kullanın. Bu işlem Neo4j gerektirmez; ham HTML cache'i ve parse edilmiş JSON manifesti üretir:
+Veri yalnızca indirilmiş Lemon klasöründen okunur; ağ ve Neo4j gerekmez. Klasör çıkarılmış olmalı (`index.html` ve `pages/` içermeli). Klasör verilmezse `data/2024 Toyota Corolla LE` kullanılır:
 
 ```powershell
-.\.venv\Scripts\python.exe main.py crawl --all --output data/processed/toyota-corolla-le-2024.json
+.\.venv\Scripts\python.exe main.py ingest-local "data/2024 Toyota Corolla LE"
+.\.venv\Scripts\python.exe main.py chunk data/processed/toyota-corolla-le-2024-local.json --output data/processed/toyota-corolla-le-2024-local-chunks.json
 ```
 
-Varsayılan kök `https://lemon-manuals.la/Toyota/2024/Corolla%20LE/` adresidir. Normal `crawl` güvenlik amacıyla sayfa/ziyaret sınırı kullanır; `--all` bu iki sınırı kaldırır ve araç kökündeki kuyruk bitene kadar `Repair and Diagnosis`, `Labor Times` ve erişilebilen diğer dizinleri gezer. Aynı içeriğin toplu kopyası olan `Repair and Diagnosis (Single Page)` bilinçli olarak dışarıda bırakılır. Manifestteki `crawl.complete` yalnız kuyruk hatasız bittiğinde `true` olur.
+`ingest-local` manifesti `data/processed/toyota-corolla-le-2024-local.json`, sayıları (makale, elenen sayfa, hata) `...-local-report.json` dosyasına yazar. Lemon her makaleyi iki kez içerir; `Repair and Diagnosis (Single Page)` kopyası atlanır. Farklı varyant/trim uyarısı taşıyan sayfalar (ör. Corolla Hybrid işçilik süreleri) varsayılan olarak alınmaz; `--include-other-variants` ile eklenebilir. `--workers` paralel süreç sayısını, `--limit N` deneme için ilk N makaleyi belirler.
 
-Tarama `data/crawl-report.json` içinde başarılı sayfa sayısını, süreyi, ağ isteği/retry/cache hit sayılarını, hata oranını ve etkin ayarları raporlar. Ham HTML `data/raw/lemon`, parse edilmiş manifest `data/processed` içinde tutulur. Cache varsayılan olarak 24 saat geçerlidir; `--cache-ttl 0` okumayı kapatır, `--refresh-cache` zorla yeniler. `--timeout`, `--retries`, `--backoff`, `--delay` ve `--concurrency` (1–16) ağ davranışını yönetir. Varsayılan concurrency 1'dir ve robots.txt daha uzun bir gecikme bildirirse o değer uygulanır.
+Her makale için sayfanın breadcrumb'ından orijinal Lemon URL'si hesaplanır (internete bağlanılmaz). Bu URL Neo4j'deki kılavuz kimliği ve sohbet ekranındaki kaynak bağlantısı olarak kullanılır.
+
+**URL'den tarama devre dışı.** Siteyi internetten tarayan eski kod `caragent/crawl_url.py` içinde korunur ve testleri çalışmaya devam eder, ancak CLI'dan çağrılmaz (`crawl` komutu kaldırıldı).
 
 Chunklama varsayılan olarak 1000 karakter ve 150 karakter overlap kullanır. Karakter yöntemi başlık, paragraf, cümle ve işlem adımı sınırlarını mümkün olduğunda korur. Boşlukla ayrılmış token veya paragraf tabanlı çalışma da seçilebilir:
 

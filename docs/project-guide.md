@@ -59,7 +59,7 @@ Sistem beş ana katmandan oluşur:
 
 | Katman | Sorumluluk | Ana dosyalar |
 |---|---|---|
-| Veri toplama | Lemon sayfalarını indirir, cache ve crawl raporu üretir | `caragent/ingest.py` |
+| Veri toplama | İndirilmiş Lemon klasörünü okur, manifest ve rapor üretir | `caragent/ingest.py` |
 | Veri hazırlama | Manifesti doğrular, sayfaları parse eder ve chunk'lara böler | `caragent/models.py`, `caragent/ingest.py` |
 | Bilgi çıkarımı | Typed entity ve yönlü relationship üretir | `caragent/entity_extractor.py` |
 | Graph ve retrieval | Neo4j şemasını kurar, ingest ve arama yapar | `caragent/graph.py` |
@@ -67,26 +67,24 @@ Sistem beş ana katmandan oluşur:
 
 ## 4. Uçtan uca veri hattı
 
-### 4.1 Crawl: ham içeriğin alınması
+### 4.1 Ingest: indirilmiş klasörden okuma
 
-Crawler, verilen Toyota araç kökünün altındaki erişilebilir Lemon Manuals sayfalarını gezer.
-`--all` kullanıldığında güvenlik amaçlı sayfa ve ziyaret sınırları kaldırılır; kuyruk bitene kadar
-araç kökü altında ilerlenir. Aynı içeriğin büyük bir kopyası olan `Repair and Diagnosis (Single
-Page)` bilinçli olarak dışarıda bırakılır.
+Veri, Lemon'dan indirilip çıkarılmış `.zip` klasöründen (`index.html` + `pages/`) okunur; ağa
+çıkılmaz. Her sayfa paralel süreçlerde parse edilir. Dizin sayfaları, aynı içeriğin kopyası olan
+`Repair and Diagnosis (Single Page)` bölümü ve farklı varyant/trim uyarısı taşıyan sayfalar elenir.
 
 ```powershell
-.\.venv\Scripts\python.exe main.py crawl --all `
-  --output data/processed/toyota-corolla-le-2024.json
+.\.venv\Scripts\python.exe main.py ingest-local "data/2024 Toyota Corolla LE"
 ```
 
 Üretilen çıktılar:
 
-- `data/raw/lemon/`: yeniden indirmeyi azaltan ham HTML cache'i,
-- `data/processed/toyota-corolla-le-2024.json`: parse edilmiş araç/kılavuz/sayfa manifesti,
-- `data/crawl-report.json`: süre, istek, retry, cache hit ve hata bilgileri.
+- `data/processed/toyota-corolla-le-2024-local.json`: parse edilmiş araç/kılavuz/sayfa manifesti,
+- `data/processed/toyota-corolla-le-2024-local-report.json`: makale, elenen sayfa ve hata sayıları.
 
-`data/raw/lemon` nihai graph verisi değildir. Kaynağın yerel kopyasıdır; parse işlemi buradaki
-HTML içeriğini normalize ederek `data/processed` altındaki JSON manifestine dönüştürür.
+Her makalenin kimliği, breadcrumb'dan hesaplanan orijinal Lemon URL'sidir; sohbet ekranındaki
+kaynak bağlantıları da bu URL'yi kullanır. Siteyi internetten tarayan eski kod
+`caragent/crawl_url.py` içinde devre dışı olarak korunur ve CLI'dan çağrılmaz.
 
 ### 4.2 Parse ve manifest
 
@@ -263,7 +261,7 @@ Windows PowerShell:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe main.py setup --pages 12
+.\.venv\Scripts\python.exe main.py setup --limit 12
 .\.venv\Scripts\python.exe main.py enable-llm
 .\.venv\Scripts\python.exe main.py serve
 ```

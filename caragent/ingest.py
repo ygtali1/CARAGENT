@@ -1,90 +1,24 @@
-"""Read explicit Toyota manifests, PDFs and Lemon HTML without guessing metadata."""
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+"""Read Toyota manifests, PDFs and extracted Lemon folders from local files only."""
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import asdict
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit, unquote, quote, urlunsplit
-from urllib.robotparser import RobotFileParser
 import json
-import threading
 import time
 
 from bs4 import BeautifulSoup
-import httpx
 from pypdf import PdfReader
 
 from .config import ROOT
-from .models import Manual, Page, Vehicle, normalize, stable_id
+from .models import Manual, Page, Vehicle, normalize
 
-DEFAULT_LEMON_URL = "https://lemon-manuals.la/Toyota/2024/Corolla%20LE/"
-USER_AGENT = "CARAGENT/0.1 (Toyota manual research; bounded crawler)"
+DEFAULT_LEMON_FOLDER = ROOT / "data" / "2024 Toyota Corolla LE"
+LEMON_MARKET = "Lemon dataset (market unspecified)"
+# Lemon ships every article twice; this top-level section is the duplicate copy.
+SINGLE_PAGE_EXPORT = "Repair and Diagnosis (Single Page)"
+# Offline breadcrumbs start with Home > Make > Year > Model; later parts are the online path.
+_BREADCRUMB_VEHICLE_PARTS = 4
 
-
-@dataclass(frozen=True)
-class CrawlConfig:
-    timeout: float = 45.0
-    retries: int = 2
-    backoff: float = 1.0
-    cache_ttl: float = 86_400.0
-    concurrency: int = 1
-    refresh_cache: bool = False
-
-    def __post_init__(self):
-        if self.timeout <= 0 or not 0 <= self.retries <= 10 or self.backoff < 0:
-            raise ValueError("Timeout pozitif, retry 0–10 ve backoff negatif olmayan bir değer olmalı.")
-        if self.cache_ttl < 0 or not 1 <= self.concurrency <= 16:
-            raise ValueError("Cache süresi negatif olamaz; eşzamanlı istek sayısı 1–16 olmalı.")
-
-
-class _RequestPacer:
-    def __init__(self, delay: float):
-        self.delay = delay
-        self.next_request = 0.0
-        self.lock = threading.Lock()
-
-    def wait(self):
-        with self.lock:
-            pause = self.next_request - time.monotonic()
-            if pause > 0:
-                time.sleep(pause)
-            self.next_request = time.monotonic() + self.delay
-
-
-def cache_is_fresh(path: Path, ttl: float, refresh=False, now=None) -> bool:
-    if refresh or ttl == 0 or not path.exists():
-        return False
-    now = time.time() if now is None else now
-    return now - path.stat().st_mtime <= ttl
-
-
-def request_with_retries(client, url: str, timeout: float, retries: int, backoff: float,
-                         pacer=None, allowed_statuses=()):
-    """Return (response, attempts); retry transport errors, 429 and 5xx responses."""
-    last_error = None
-    for attempt in range(retries + 1):
-        if pacer:
-            pacer.wait()
-        try:
-            response = client.get(url, timeout=timeout)
-            if response.status_code in allowed_statuses or 200 <= response.status_code < 400:
-                return response, attempt + 1
-            if response.status_code != 429 and response.status_code < 500:
-                response.raise_for_status()
-            last_error = httpx.HTTPStatusError(
-                f"retryable HTTP status {response.status_code}",
-                request=response.request, response=response
-            )
-        except httpx.HTTPError as exc:
-            if (isinstance(exc, httpx.HTTPStatusError)
-                    and exc.response.status_code != 429
-                    and exc.response.status_code < 500):
-                exc.caragent_attempts = attempt + 1
-                raise
-            last_error = exc
-        if attempt < retries and backoff:
-            time.sleep(backoff * (2 ** attempt))
-    assert last_error is not None
-    last_error.caragent_attempts = retries + 1
-    raise last_error
 
 def canonical_url(url: str) -> str:
     p = urlsplit(url)
@@ -104,18 +38,6 @@ def canonical_url(url: str) -> str:
     if segments and p.path.endswith("/"):
         path += "/"
     return urlunsplit((p.scheme.lower(), p.netloc.lower(), path, "", ""))
-
-
-def in_scope(url: str, root: str) -> bool:
-    p, r = urlsplit(canonical_url(url)), urlsplit(canonical_url(root))
-    return p.scheme == "https" and p.netloc == r.netloc and p.path.startswith(r.path)
-
-
-def is_crawlable_directory(url: str, root: str) -> bool:
-    """Follow model-local directories while avoiding the duplicate single-page export."""
-    path = unquote(urlsplit(url).path)
-    return (in_scope(url, root) and path.endswith("/")
-            and "/Repair and Diagnosis (Single Page)/" not in path)
 
 
 def _span(cell, name: str) -> int:
@@ -152,7 +74,10 @@ def _table_rows(table) -> list[list[str]]:
 
 
 def parse_html(html: str, url: str) -> tuple[Page | None, list[str]]:
-    soup = BeautifulSoup(html, "html.parser")
+    return _parse_main(BeautifulSoup(html, "html.parser"), url)
+
+
+def _parse_main(soup, url: str) -> tuple[Page | None, list[str]]:
     body = soup.select_one(".main") or soup.select_one("main") or soup.select_one("article")
     if body is None:
         raise ValueError("Kılavuz içerik alanı bulunamadı: " + url)
@@ -220,158 +145,144 @@ def read_manifest(path: Path) -> list[Manual]:
     return manuals
 
 
-def crawl_lemon(root=DEFAULT_LEMON_URL, max_pages=12, max_requests=80, delay=1.0,
-                output: Path | None = None, *, timeout=45.0, retries=2, backoff=1.0,
-                cache_ttl=86_400.0, refresh_cache=False, concurrency=1) -> dict:
-    """Bounded, resumable crawl with polite pacing, retries and an expiring cache."""
+def parse_offline_page(html: str, relative_path: str) -> tuple[Page | None, list[str], bool]:
+    """Parse a page of an extracted Lemon .zip: (page, breadcrumb names, other-variant flag)."""
+    soup = BeautifulSoup(html, "html.parser")
+    breadcrumb = [a.get_text(" ", strip=True) for a in soup.select(".header a.breadcrumb-part")]
+    other_variant = soup.select_one(".main .other-variant") is not None
+    page, _ = _parse_main(soup, relative_path)
+    return page, breadcrumb, other_variant
+
+
+def lemon_url_from_breadcrumb(breadcrumb: list[str], vehicle: Vehicle) -> str:
+    """Rebuild the online Lemon URL so offline and crawled manuals share keys and links."""
+    expected = [vehicle.make, str(vehicle.year), vehicle.model]
+    if breadcrumb[1:_BREADCRUMB_VEHICLE_PARTS] != expected:
+        raise ValueError(f"Breadcrumb araç bilgisi uyuşmuyor: {' > '.join(breadcrumb)}")
+    sections = breadcrumb[_BREADCRUMB_VEHICLE_PARTS:]
+    if not sections:
+        raise ValueError("Breadcrumb bölüm içermiyor.")
+    return canonical_url(lemon_root(vehicle)
+                         + "".join(quote(part, safe="") + "/" for part in sections))
+
+
+def lemon_root(vehicle: Vehicle) -> str:
+    return canonical_url(f"https://lemon-manuals.la/{quote(vehicle.make)}/{vehicle.year}/"
+                         f"{quote(vehicle.model)}/")
+
+
+def _parse_offline_file(args: tuple[str, str]) -> tuple[str, str, dict | None, list[str], str | None]:
+    folder, relative_path = args
+    try:
+        html = (Path(folder) / relative_path).read_text(encoding="utf-8")
+        page, breadcrumb, other_variant = parse_offline_page(html, relative_path)
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        return relative_path, "error", None, [], str(exc)
+    if page is None:
+        return relative_path, "no_text", None, breadcrumb, None
+    return (relative_path, "other_variant" if other_variant else "article",
+            asdict(page), breadcrumb, None)
+
+
+def _page_sort_key(path: Path):
+    return (0, int(path.stem), "") if path.stem.isdigit() else (1, 0, path.stem)
+
+
+def lemon_folder_vehicle(folder: Path) -> Vehicle:
+    index = folder / "index.html"
+    if not index.is_file():
+        raise ValueError(f"index.html bulunamadı; .zip tamamen çıkarılmış olmalı: {folder}")
+    h1 = BeautifulSoup(index.read_text(encoding="utf-8"), "html.parser").select_one(".main h1")
+    parts = [part.strip() for part in h1.get_text(strip=True).split(":")] if h1 else []
+    if len(parts) != 3 or not parts[1].isdigit():
+        raise ValueError("index.html başlığı 'Marka: Yıl: Model' biçiminde olmalı.")
+    return Vehicle(parts[2], int(parts[1]), LEMON_MARKET, parts[0])
+
+
+def ingest_lemon_folder(folder: Path, output: Path | None = None, *,
+                        include_other_variants=False, workers: int | None = None,
+                        limit=0) -> dict:
+    """Convert an extracted Lemon offline manual into a schema_version=1 manifest."""
     started = time.monotonic()
-    config = CrawlConfig(timeout, retries, backoff, cache_ttl, concurrency, refresh_cache)
-    root = canonical_url(root)
-    parsed = urlsplit(root)
-    parts = unquote(parsed.path).strip("/").split("/")
-    if (parsed.scheme != "https" or parsed.netloc != "lemon-manuals.la"
-            or len(parts) < 3 or parts[0] != "Toyota" or not parts[1].isdigit()):
-        raise ValueError("Lemon URL bir Toyota/model-yılı/model veya kılavuz dizini olmalı.")
-    if not root.endswith("/"):
-        root += "/"
-    if not 0 <= max_pages <= 100_000 or not 0 <= max_requests <= 500_000 or delay < 0.5:
-        raise ValueError("Sayfa 0–100000, istek 0–500000, bekleme en az 0.5 saniye olmalı; 0 sınırsızdır.")
-    vehicle = Vehicle(parts[2], int(parts[1]), "Lemon dataset (market unspecified)")
-    output = output or ROOT / "data" / "processed" / "toyota-lemon.json"
+    folder = Path(folder).resolve()
+    vehicle = lemon_folder_vehicle(folder)
+    if limit < 0 or (workers is not None and not 1 <= workers <= 61):
+        raise ValueError("limit negatif olamaz; workers 1–61 olmalı.")
+    files = sorted((folder / "pages").glob("*.html"), key=_page_sort_key)
+    if not files:
+        raise ValueError(f"pages/*.html bulunamadı: {folder}")
+    jobs = [(str(folder), path.relative_to(folder).as_posix()) for path in files]
+    output = output or ROOT / "data" / "processed" / (
+        f"{vehicle.make}-{vehicle.model}-{vehicle.year}-local".casefold().replace(" ", "-") + ".json")
     output.parent.mkdir(parents=True, exist_ok=True)
-    cache = ROOT / "data" / "raw" / "lemon"
-    cache.mkdir(parents=True, exist_ok=True)
-    queue, seen, manuals, errors = [root], set(), [], []
-    fetched = cache_hits = stale_cache_hits = retry_count = 0
-    pacer = _RequestPacer(delay)
 
-    def write_manifest(complete=False):
-        payload = {
-            "schema_version": 1,
-            "crawl": {"root": root, "complete": complete, "visited": len(seen),
-                      "errors": len(errors)},
-            "manuals": manuals,
-        }
-        output.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    with httpx.Client(headers={"User-Agent": USER_AGENT}, follow_redirects=False) as client:
-        robots = RobotFileParser()
-        response, _ = request_with_retries(client, "https://lemon-manuals.la/robots.txt",
-                                           config.timeout, config.retries, config.backoff,
-                                           allowed_statuses=(404,))
-        if response.status_code == 200:
-            robots.parse(response.text.splitlines())
-        elif response.status_code == 404:
-            robots.parse([])
-        else:
-            raise ValueError(f"robots.txt kontrol edilemedi ({response.status_code}); tarama yapılmadı.")
-        requested_delay = robots.crawl_delay(USER_AGENT) or robots.crawl_delay("*") or 0
-        delay = max(delay, requested_delay)
-        pacer.delay = delay
-
-        def fetch(url):
-            file = cache / (stable_id(url) + ".html")
-            if cache_is_fresh(file, config.cache_ttl, config.refresh_cache):
-                try:
-                    return file.read_text(encoding="utf-8"), 0, "fresh", None
-                except OSError as exc:
-                    return None, 0, None, exc
-            try:
-                res, attempts = request_with_retries(client, url, config.timeout, config.retries,
-                                                     config.backoff, pacer)
-                if "text/html" not in res.headers.get("content-type", "") or len(res.content) > 10_000_000:
-                    raise ValueError("HTML dışı veya çok büyük içerik")
-                file.write_text(res.text, encoding="utf-8")
-                return res.text, attempts, None, None
-            except (httpx.HTTPError, ValueError, OSError) as exc:
-                attempts = getattr(exc, "caragent_attempts", config.retries + 1)
-                permanent_http_error = (isinstance(exc, httpx.HTTPStatusError)
-                                        and exc.response.status_code != 429
-                                        and exc.response.status_code < 500)
-                if permanent_http_error:
-                    return None, attempts, None, exc
-                if file.exists():
-                    try:
-                        return file.read_text(encoding="utf-8"), attempts, "stale", exc
-                    except OSError:
-                        pass
-                return None, attempts, None, exc
-
-        def process(url):
-            html, attempts, cache_state, warning = fetch(url)
-            if html is None:
-                return url, None, [], attempts, cache_state, warning
-            try:
-                page, links = parse_html(html, url)
-                return url, page, links, attempts, cache_state, warning
-            except (ValueError, OSError) as exc:
-                return url, None, [], attempts, cache_state, exc
-
-        while (queue and (max_pages == 0 or len(manuals) < max_pages)
-               and (max_requests == 0 or len(seen) < max_requests)):
-            batch = []
-            batch_limit = config.concurrency
-            if max_requests:
-                batch_limit = min(batch_limit, max_requests - len(seen))
-            if max_pages:
-                batch_limit = min(batch_limit, max_pages - len(manuals))
-            while queue and len(batch) < batch_limit:
-                url = queue.pop()
-                if url in seen or not is_crawlable_directory(url, root):
-                    continue
-                seen.add(url)
-                if not robots.can_fetch(USER_AGENT, url):
-                    errors.append({"url": url, "error": "robots.txt disallows"})
-                    continue
-                batch.append(url)
-            if not batch:
+    manuals, errors, by_key = [], [], {}
+    counts = {"articles": 0, "no_text": 0, "other_variant_skipped": 0,
+              "single_page_export_skipped": 0, "duplicate_skipped": 0, "key_collisions": 0,
+              "errors": 0}
+    executor, done = None, 0
+    if workers == 1:
+        results = map(_parse_offline_file, jobs)
+    else:
+        executor = ProcessPoolExecutor(max_workers=workers)
+        results = executor.map(_parse_offline_file, jobs, chunksize=64)
+    try:
+        for done, (relative_path, status, page, breadcrumb, error) in enumerate(results, 1):
+            if done % 5000 == 0:
+                print(f"[{done}/{len(jobs)}] {len(manuals)} makale", flush=True)
+            if status == "error":
+                errors.append({"file": relative_path, "error": error})
                 continue
-            executor = None
-            if config.concurrency == 1:
-                results = map(process, batch)
-            else:
-                executor = ThreadPoolExecutor(max_workers=config.concurrency)
-                results = executor.map(process, batch)
+            if status == "no_text":
+                counts["no_text"] += 1
+                continue
+            if status == "other_variant" and not include_other_variants:
+                counts["other_variant_skipped"] += 1
+                continue
             try:
-                for url, page, links, attempts, cache_state, warning in results:
-                    fetched += attempts
-                    retry_count += max(0, attempts - 1)
-                    cache_hits += int(cache_state == "fresh")
-                    stale_cache_hits += int(cache_state == "stale")
-                    if warning:
-                        errors.append({"url": url, "error": str(warning),
-                                       "stale_cache_used": cache_state == "stale"})
-                    if page:
-                        manuals.append({"key": url, "title": page.title, "vehicle": asdict(vehicle),
-                                        "language": "en", "source": url, "pages": [asdict(page)]})
-                        total = str(max_pages) if max_pages else "all"
-                        print(f"[{len(manuals)}/{total}] {page.title}", flush=True)
-                        # Keep the visible JSON in sync with progress. This costs more I/O,
-                        # but makes long full-vehicle crawls safely resumable and inspectable.
-                        write_manifest()
-                    # Lemon overview pages can contain useful text and child directories.
-                    # Persist the text above and still traverse every in-scope child.
-                    children = [link for link in links
-                                if is_crawlable_directory(link, root) and link not in seen]
-                    queue.extend(reversed(children))
-            finally:
-                if executor:
-                    executor.shutdown(wait=True)
-    complete = not queue and not errors
-    if manuals:
-        write_manifest(complete)
-    report = {"root": root, "complete": complete,
-              "articles": len(manuals), "visited": len(seen), "network_requests": fetched,
-              "retries": retry_count, "cache_hits": cache_hits, "stale_cache_hits": stale_cache_hits,
-              "error_rate": round(len(errors) / len(seen), 4) if seen else 0.0,
-              "elapsed_seconds": round(time.monotonic() - started, 3),
-              "remaining_links": len(queue), "limited": bool(queue), "errors": errors,
-              "settings": {"max_pages": max_pages, "max_requests": max_requests, "delay": delay,
-                           "timeout": config.timeout, "retries": config.retries,
-                           "backoff": config.backoff, "cache_ttl": config.cache_ttl,
-                           "refresh_cache": config.refresh_cache, "concurrency": config.concurrency},
-              "manifest": str(output)}
-    (ROOT / "data" / "crawl-report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+                url = lemon_url_from_breadcrumb(breadcrumb, vehicle)
+            except ValueError as exc:
+                errors.append({"file": relative_path, "error": str(exc)})
+                continue
+            if breadcrumb[_BREADCRUMB_VEHICLE_PARTS] == SINGLE_PAGE_EXPORT:
+                counts["single_page_export_skipped"] += 1
+                continue
+            key = url
+            if key in by_key:
+                if by_key[key] == page["text"]:
+                    counts["duplicate_skipped"] += 1
+                    continue
+                # Same breadcrumb path but different content: keep both, traceable to the file.
+                counts["key_collisions"] += 1
+                key = f"{url}#{relative_path}"
+            by_key[key] = page["text"]
+            page = {**page, "url": url}
+            manuals.append({"key": key, "title": page["title"], "vehicle": asdict(vehicle),
+                            "language": "en", "source": url,
+                            "section": " > ".join(breadcrumb[_BREADCRUMB_VEHICLE_PARTS:-1]),
+                            "local_file": relative_path,
+                            "other_variant": status == "other_variant",
+                            "pages": [page]})
+            if limit and len(manuals) >= limit:
+                break
+    finally:
+        if executor:
+            executor.shutdown(wait=True, cancel_futures=True)
+    counts["articles"] = len(manuals)
+    counts["errors"] = len(errors)
     if not manuals:
-        raise ValueError("Metin sayfası alınamadı. data/crawl-report.json dosyasını inceleyin.")
+        raise ValueError("Klasörde metin içeren makale bulunamadı.")
+    report = {"folder": str(folder), "vehicle": asdict(vehicle), "files": done,
+              **counts, "complete": done == len(jobs) and not errors,
+              "elapsed_seconds": round(time.monotonic() - started, 3),
+              "settings": {"include_other_variants": include_other_variants,
+                           "workers": workers, "limit": limit},
+              "errors_sample": errors[:50], "manifest": str(output)}
+    payload = {"schema_version": 1,
+               "local_import": {key: report[key] for key in
+                                ("folder", "files", "complete", "articles", "errors", "settings")},
+               "manuals": manuals}
+    output.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    output.with_name(output.stem + "-report.json").write_text(
+        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     return report

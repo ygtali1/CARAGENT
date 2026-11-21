@@ -1,4 +1,4 @@
-param([int]$Pages = 12)
+param([int]$Limit = 0)
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $projectRoot
@@ -13,5 +13,5 @@ if (-not (Test-Path -LiteralPath $venvPython)) {
 if ($LASTEXITCODE -ne 0) { throw 'Python sürümü uygun değil.' }
 & $venvPython -m pip install -r requirements.txt
 if ($LASTEXITCODE -ne 0) { throw 'Paket kurulumu başarısız.' }
-& $venvPython main.py setup --pages $Pages
+& $venvPython main.py setup --limit $Limit
 if ($LASTEXITCODE -ne 0) { throw 'Kurulum tamamlanamadı. Yukarıdaki hatayı inceleyin.' }

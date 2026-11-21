@@ -15,7 +15,7 @@ from .config import ROOT, Settings, configure
 from .entity_extractor import (EntityExtractor, ExtractorConfig, evaluate_extraction,
                                extract_chunks)
 from .graph import GraphStore, GraphStoreError
-from .ingest import DEFAULT_LEMON_URL, crawl_lemon, read_manifest
+from .ingest import DEFAULT_LEMON_FOLDER, ingest_lemon_folder, read_manifest
 from .models import chunks_for_manual, resolve_chunking
 from .rag import ask
 from .tuning import compare_chunking
@@ -25,19 +25,11 @@ def output(value):
     print(json.dumps(value, ensure_ascii=False, indent=2))
 
 
-def add_crawl_options(parser):
-    parser.add_argument("--pages", type=int, default=12)
-    parser.add_argument("--requests", type=int, default=80)
-    parser.add_argument("--all", action="store_true",
-                        help="Araç kökü altındaki kuyruk bitene kadar tara; pages/requests sınırlarını kaldırır")
-    parser.add_argument("--delay", type=float, default=1.0)
-    parser.add_argument("--timeout", type=float, default=45.0)
-    parser.add_argument("--retries", type=int, default=2)
-    parser.add_argument("--backoff", type=float, default=1.0)
-    parser.add_argument("--cache-ttl", type=float, default=86_400.0,
-                        help="Ham HTML cache süresi (saniye); 0 cache okumayı kapatır")
-    parser.add_argument("--refresh-cache", action="store_true")
-    parser.add_argument("--concurrency", type=int, default=1)
+def add_local_options(parser):
+    parser.add_argument("--include-other-variants", action="store_true",
+                        help="Farklı varyant/trim uyarısı taşıyan sayfaları da al (varsayılan: atla)")
+    parser.add_argument("--workers", type=int, help="Paralel süreç sayısı; varsayılan CPU sayısı")
+    parser.add_argument("--limit", type=int, default=0, help="Deneme için ilk N makale; 0 hepsi")
 
 
 def add_chunk_options(parser):
@@ -49,12 +41,9 @@ def add_chunk_options(parser):
                         help="Yönteme göre örtüşen karakter, token veya paragraf sayısı")
 
 
-def crawl_arguments(args):
-    return {"max_pages": 0 if args.all else args.pages,
-            "max_requests": 0 if args.all else args.requests, "delay": args.delay,
-            "timeout": args.timeout, "retries": args.retries, "backoff": args.backoff,
-            "cache_ttl": args.cache_ttl, "refresh_cache": args.refresh_cache,
-            "concurrency": args.concurrency}
+def local_arguments(args):
+    return {"include_other_variants": args.include_other_variants,
+            "workers": args.workers, "limit": args.limit}
 
 
 def wait_for_database(store, timeout=180):
@@ -77,15 +66,18 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Toyota kılavuzları için CARAGENT GraphRAG")
     subs = parser.add_subparsers(dest="command")
     subs.add_parser("configure", help=".env dosyası ve rastgele yerel parola oluştur")
-    setup = subs.add_parser("setup", help="Neo4j başlat, şemayı oluştur ve Toyota sayfalarını içe aktar")
-    setup.add_argument("--url", default=DEFAULT_LEMON_URL)
-    add_crawl_options(setup)
+    setup = subs.add_parser("setup", help="Neo4j başlat, şemayı oluştur ve indirilmiş klasörü içe aktar")
+    setup.add_argument("--folder", type=Path, default=DEFAULT_LEMON_FOLDER,
+                       help="index.html ve pages/ içeren çıkarılmış Lemon klasörü")
+    add_local_options(setup)
     add_chunk_options(setup)
     subs.add_parser("init", help="Mevcut Neo4j veritabanında graph şemasını oluştur")
-    crawl = subs.add_parser("crawl", help="Lemon Manuals Toyota sayfalarını indir")
-    crawl.add_argument("--url", default=DEFAULT_LEMON_URL)
-    crawl.add_argument("--output", type=Path)
-    add_crawl_options(crawl)
+    local = subs.add_parser("ingest-local",
+                            help="İndirilmiş Lemon klasörünü manifest JSON'una dönüştür (ağ ve Neo4j gerekmez)")
+    local.add_argument("folder", type=Path, nargs="?", default=DEFAULT_LEMON_FOLDER,
+                       help="index.html ve pages/ içeren çıkarılmış .zip klasörü")
+    local.add_argument("--output", type=Path)
+    add_local_options(local)
     ingest = subs.add_parser("ingest", help="JSON manifesti graph'a aktar")
     ingest.add_argument("manifest", type=Path)
     add_chunk_options(ingest)
@@ -138,8 +130,9 @@ def main(argv=None):
         if args.command == "configure":
             print(configure())
             return 0
-        if args.command == "crawl":
-            output(crawl_lemon(args.url, output=args.output, **crawl_arguments(args)))
+        if args.command == "ingest-local":
+            report = ingest_lemon_folder(args.folder, args.output, **local_arguments(args))
+            output({key: value for key, value in report.items() if key != "errors_sample"})
             return 0
         if args.command == "benchmark-chunks":
             manuals = read_manifest(args.manifest.resolve())
@@ -206,8 +199,8 @@ def main(argv=None):
         if args.command == "init":
             print("Neo4j graph şeması hazır.")
         elif args.command == "setup":
-            report = crawl_lemon(args.url, **crawl_arguments(args))
-            output(report)
+            report = ingest_lemon_folder(args.folder, **local_arguments(args))
+            output({key: value for key, value in report.items() if key != "errors_sample"})
             manuals = read_manifest(Path(report["manifest"]))
             chunking = resolve_chunking(args.chunk_strategy, args.chunk_size, args.chunk_overlap)
             for manual in manuals:

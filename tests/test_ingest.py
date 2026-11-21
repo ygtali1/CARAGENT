@@ -1,16 +1,15 @@
 import json
-import os
 from pathlib import Path
 
 import pytest
 from pypdf import PdfWriter
 
-import httpx
-
-from caragent.ingest import (CrawlConfig, cache_is_fresh, canonical_url, in_scope,
-                             is_crawlable_directory, parse_html, read_manifest,
-                             request_with_retries)
-from caragent.models import Manual, Page, Vehicle, components, resolve_chunking, split_text
+from caragent.cli import main
+from caragent.ingest import (LEMON_MARKET, canonical_url, ingest_lemon_folder,
+                             lemon_url_from_breadcrumb, parse_html, parse_offline_page,
+                             read_manifest)
+from caragent.models import (Manual, Page, Vehicle, chunks_for_manual, components,
+                             resolve_chunking, split_text)
 from caragent.tuning import compare_chunking
 
 
@@ -49,17 +48,6 @@ def test_directory_is_not_a_manual():
     assert page is None and links[0].endswith("/Oil/")
 
 
-def test_crawler_scope_does_not_escape_toyota_variant():
-    root = "https://lemon-manuals.la/Toyota/2024/Corolla%20LE/"
-    assert in_scope(root + "Oil/#test", root)
-    assert not in_scope("https://lemon-manuals.la/Honda/2024/", root)
-    assert not in_scope("https://evil.test/Toyota/2024/Corolla%20LE/", root)
-    assert not in_scope("http://lemon-manuals.la/Toyota/2024/Corolla%20LE/", root)
-    assert not in_scope("https://lemon-manuals.la/Toyota/2024/Corolla%20LEX/", root)
-    assert not in_scope(root + "%2e%2e/%2e%2e/%2e%2e/Honda/", root)
-    assert canonical_url(root + "Oil/#one") == canonical_url(root + "Oil/#two")
-
-
 def test_canonical_url_keeps_encoded_slash_inside_segment():
     root = "https://lemon-manuals.la/Toyota/2024/Corolla%20LE/"
     url = root + "Heating%2C%20Ventilation%20%26%20A%2FC%20%28HVAC%29/Service%20%5B06%2F2018%5D/"
@@ -68,61 +56,90 @@ def test_canonical_url_keeps_encoded_slash_inside_segment():
     assert canonical_url(root + "Repair%20and%20Diagnosis/") == root + "Repair%20and%20Diagnosis/"
 
 
-def test_vehicle_root_covers_all_manual_sections_without_duplicate_export():
-    root = "https://lemon-manuals.la/Toyota/2024/Corolla%20LE/"
-    assert is_crawlable_directory(root + "Repair%20and%20Diagnosis/", root)
-    assert is_crawlable_directory(root + "Labor%20Times/", root)
-    assert not is_crawlable_directory(root + "Repair%20and%20Diagnosis%20%28Single%20Page%29/", root)
-    assert not is_crawlable_directory("https://lemon-manuals.la/Toyota/2024/Camry/", root)
+def _offline_page(crumbs: list[str], main: str) -> str:
+    links = " &gt;&gt; ".join(f'<a class="breadcrumb-part" href="../404.html">{c}</a>'
+                              for c in ["Home", "Toyota", "2024", "Corolla LE", *crumbs])
+    return (f'<html><body><div class="theme-colors header"><div class="branding">LEMON</div>{links}'
+            f'</div><div class="main">{main}</div><div class="footer">About</div></body></html>')
 
 
-def test_unlimited_vehicle_crawl_parses_all_sections_and_marks_manifest_complete(monkeypatch, tmp_path):
-    root = "https://lemon-manuals.la/Toyota/2024/Corolla%20LE/"
+def _write_offline_folder(folder: Path) -> None:
+    (folder / "pages").mkdir(parents=True)
+    (folder / "index.html").write_text(
+        '<div class="main"><h1>Toyota: 2024: Corolla LE</h1><ul><li>x</ul></div>', encoding="utf-8")
+    article = ("<h1>Torque Specifications [11/2022 - ]</h1><table>"
+               "<tr><th>Part</th><th>Torque</th></tr><tr><td>Drain plug</td><td>40 N*m</td></tr>"
+               "</table><p>Tighten the bolts in the order shown.</p><img src='../images/a.png'>")
     pages = {
-        root: '<div class="main"><h1>Corolla LE</h1><ul>'
-              '<li><a href="Repair%20and%20Diagnosis/">Repair</a></li>'
-              '<li><a href="Labor%20Times/">Labor</a></li>'
-              '<li><a href="Repair%20and%20Diagnosis%20%28Single%20Page%29/">Duplicate</a></li>'
-              '</ul></div>',
-        root + "Repair%20and%20Diagnosis/": '<div class="main"><h1>Repair</h1><ul>'
-              '<li><a href="Engine/">Engine</a></li></ul></div>',
-        root + "Labor%20Times/": '<div class="main"><h1>Labor overview</h1>'
-              '<div>Labor time overview contains useful text and also links to detailed sections.</div>'
-              '<a href="Brakes/">Brakes</a></div>',
-        root + "Repair%20and%20Diagnosis/Engine/": '<div class="main"><h1>Engine article</h1>'
-              '<div>Engine oil inspection fixture with enough text to become a parsed manual page.</div></div>',
-        root + "Labor%20Times/Brakes/": '<div class="main"><h1>Brake labor article</h1>'
-              '<div>Brake labor time fixture with enough text to become another parsed manual page.</div></div>',
+        "1": _offline_page([], '<h1>Toyota: 2024: Corolla LE</h1><ul><li><a href="2.html">R</a></ul>'),
+        "2": _offline_page(["Repair and Diagnosis", "HVAC", "Torque Specifications [11/2022 - ]"],
+                           article),
+        "3": _offline_page(["Repair and Diagnosis (Single Page)", "HVAC",
+                            "Torque Specifications [11/2022 - ]"], article),
+        "10": _offline_page(["Labor Times", "Other Variant", "Brake: Remove & Replace"],
+                            '<h1>Brake: Remove &amp; Replace</h1><div class="other-warning '
+                            'other-variant"><b>WARNING:</b> This page is about the Corolla Hybrid '
+                            'LE.</div><table><tr><td>1.4</td><td>0.8</td></tr></table>'),
     }
+    for name, html in pages.items():
+        (folder / "pages" / f"{name}.html").write_text(html, encoding="utf-8")
 
-    class Client:
-        def __enter__(self):
-            return self
 
-        def __exit__(self, *args):
-            pass
+def test_offline_breadcrumb_rebuilds_online_lemon_url():
+    html = _offline_page(["Repair and Diagnosis", "Heating, Ventilation & A/C (HVAC)",
+                          "Service Data [06/2020 - ]"],
+                         "<h1>Service Data [06/2020 - ]</h1><p>Refrigerant charge volume: 420 +/- 30 g for the vehicle.</p>")
+    page, breadcrumb, other_variant = parse_offline_page(html, "pages/9.html")
+    url = lemon_url_from_breadcrumb(breadcrumb, Vehicle("Corolla LE", 2024, LEMON_MARKET))
+    assert url == ("https://lemon-manuals.la/Toyota/2024/Corolla%20LE/Repair%20and%20Diagnosis/"
+                   "Heating%2C%20Ventilation%20%26%20A%2FC%20%28HVAC%29/"
+                   "Service%20Data%20%5B06%2F2020%20-%20%5D/")
+    assert page.title == "Service Data [06/2020 - ]" and "LEMON" not in page.text
+    assert other_variant is False
+    with pytest.raises(ValueError):
+        lemon_url_from_breadcrumb(breadcrumb, Vehicle("Camry", 2024, LEMON_MARKET))
 
-        def get(self, url, timeout):
-            request = httpx.Request("GET", url)
-            if url.endswith("/robots.txt"):
-                return httpx.Response(200, request=request,
-                                      text="User-agent: *\nAllow: /",
-                                      headers={"content-type": "text/plain"})
-            return httpx.Response(200, request=request, text=pages[url],
-                                  headers={"content-type": "text/html"})
 
-    monkeypatch.setattr("caragent.ingest.ROOT", tmp_path)
-    monkeypatch.setattr("caragent.ingest.httpx.Client", lambda **kwargs: Client())
-    monkeypatch.setattr("caragent.ingest.time.sleep", lambda _: None)
-    output_path = tmp_path / "processed" / "complete.json"
-    from caragent.ingest import crawl_lemon
-    report = crawl_lemon(root, max_pages=0, max_requests=0, delay=0.5, output=output_path)
-    manifest = json.loads(output_path.read_text(encoding="utf-8"))
-    assert report["complete"] is True and report["articles"] == 3
-    assert manifest["crawl"]["complete"] is True
-    assert {manual["title"] for manual in manifest["manuals"]} == {
-        "Engine article", "Labor overview", "Brake labor article"
-    }
+def test_local_folder_ingest_skips_duplicates_and_other_variants_then_chunks(tmp_path):
+    folder, output = tmp_path / "2024 Toyota Corolla LE", tmp_path / "local.json"
+    _write_offline_folder(folder)
+    report = ingest_lemon_folder(folder, output, workers=1)
+    assert (report["articles"], report["single_page_export_skipped"],
+            report["other_variant_skipped"], report["no_text"], report["errors"]) == (1, 1, 1, 1, 0)
+    assert report["complete"] is True
+    manuals = read_manifest(output)
+    manual = manuals[0]
+    assert manual.key == ("https://lemon-manuals.la/Toyota/2024/Corolla%20LE/Repair%20and%20Diagnosis/"
+                          "HVAC/Torque%20Specifications%20%5B11%2F2022%20-%20%5D/")
+    assert manual.vehicle == Vehicle("Corolla LE", 2024, LEMON_MARKET)
+    assert manual.pages[0].images == ("images/a.png",)
+    assert "Drain plug | 40 N*m" in manual.pages[0].text
+    chunks = chunks_for_manual(manual, resolve_chunking("character"))
+    assert chunks and chunks[0].source == manual.key
+    included = ingest_lemon_folder(folder, output, workers=1, include_other_variants=True)
+    assert included["articles"] == 2 and included["other_variant_skipped"] == 0
+    other = next(m for m in read_manifest(output) if m.title.startswith("Brake"))
+    assert "Corolla Hybrid" in other.pages[0].text
+
+
+def test_local_folder_ingest_limit_counts_articles_and_cli_has_no_url_crawl(tmp_path):
+    folder, output = tmp_path / "2024 Toyota Corolla LE", tmp_path / "local.json"
+    _write_offline_folder(folder)
+    (folder / "pages" / "11.html").write_text(_offline_page(
+        ["Repair and Diagnosis", "Brakes", "Brake Pad Inspection"],
+        "<h1>Brake Pad Inspection</h1><p>Measure the brake pad thickness at several points.</p>"),
+        encoding="utf-8")
+    report = ingest_lemon_folder(folder, output, workers=1, limit=1)
+    assert report["articles"] == 1 and report["complete"] is False
+    assert main(["ingest-local", str(folder), "--output", str(output), "--workers", "1"]) == 0
+    assert len(read_manifest(output)) == 2
+    with pytest.raises(SystemExit):
+        main(["crawl"])
+
+
+def test_local_folder_ingest_requires_extracted_index(tmp_path):
+    with pytest.raises(ValueError, match="index.html"):
+        ingest_lemon_folder(tmp_path, tmp_path / "out.json", workers=1)
 
 
 def test_chunking_covers_text_without_crossing_pages():
@@ -147,47 +164,6 @@ def test_character_token_and_paragraph_chunking_have_valid_overlap():
     assert resolve_chunking("token").size == 250
     with pytest.raises(ValueError, match="Chunklama"):
         resolve_chunking("sentence")
-
-
-def test_cache_ttl_refresh_and_crawl_config_validation(tmp_path):
-    cached = tmp_path / "page.html"
-    cached.write_text("fixture", encoding="utf-8")
-    os.utime(cached, (100, 100))
-    assert cache_is_fresh(cached, 20, now=110)
-    assert not cache_is_fresh(cached, 5, now=110)
-    assert not cache_is_fresh(cached, 20, refresh=True, now=110)
-    with pytest.raises(ValueError, match="eşzamanlı"):
-        CrawlConfig(concurrency=17)
-
-
-@pytest.mark.parametrize("retry_status", [429, 503])
-def test_retry_uses_exponential_attempt_budget(monkeypatch, retry_status):
-    calls = []
-
-    class Client:
-        def get(self, url, timeout):
-            calls.append((url, timeout))
-            request = httpx.Request("GET", url)
-            status = retry_status if len(calls) < 3 else 200
-            return httpx.Response(status, request=request, text="ok")
-
-    monkeypatch.setattr("caragent.ingest.time.sleep", lambda _: None)
-    response, attempts = request_with_retries(Client(), "https://example.test", 3, 2, 0.1)
-    assert response.status_code == 200 and attempts == 3 and len(calls) == 3
-
-
-def test_retry_does_not_repeat_permanent_client_error():
-    class Client:
-        calls = 0
-
-        def get(self, url, timeout):
-            self.calls += 1
-            return httpx.Response(404, request=httpx.Request("GET", url))
-
-    client = Client()
-    with pytest.raises(httpx.HTTPStatusError) as caught:
-        request_with_retries(client, "https://example.test/missing", 3, 2, 0)
-    assert client.calls == 1 and caught.value.caragent_attempts == 1
 
 
 def test_chunk_benchmark_compares_three_profiles_with_retrieval_proxy():
