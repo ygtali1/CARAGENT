@@ -201,10 +201,10 @@ def main(argv=None):
         elif args.command == "setup":
             report = ingest_lemon_folder(args.folder, **local_arguments(args))
             output({key: value for key, value in report.items() if key != "errors_sample"})
-            manuals = read_manifest(Path(report["manifest"]))
             chunking = resolve_chunking(args.chunk_strategy, args.chunk_size, args.chunk_overlap)
-            for manual in manuals:
-                output(store.ingest(manual, chunking))
+            for manifest_path in report["manifests"].values():
+                for manual in read_manifest(Path(manifest_path)):
+                    output(store.ingest(manual, chunking))
             output(store.stats())
             print("Hazır. Ekran için: python main.py serve")
         elif args.command == "ingest":

@@ -79,10 +79,10 @@ Veri yalnızca indirilmiş Lemon klasöründen okunur; ağ ve Neo4j gerekmez. Kl
 
 ```powershell
 .\.venv\Scripts\python.exe main.py ingest-local "data/2024 Toyota Corolla LE"
-.\.venv\Scripts\python.exe main.py chunk data/processed/toyota-corolla-le-2024-local.json --output data/processed/toyota-corolla-le-2024-local-chunks.json
+.\.venv\Scripts\python.exe main.py chunk data/processed/toyota-corolla-le-2024-local-brakes.json --output data/processed/toyota-corolla-le-2024-local-brakes-chunks.json
 ```
 
-`ingest-local` manifesti `data/processed/toyota-corolla-le-2024-local.json`, sayıları (makale, elenen sayfa, hata) `...-local-report.json` dosyasına yazar. Lemon her makaleyi iki kez içerir; `Repair and Diagnosis (Single Page)` kopyası atlanır. Farklı varyant/trim uyarısı taşıyan sayfalar (ör. Corolla Hybrid işçilik süreleri) varsayılan olarak alınmaz; `--include-other-variants` ile eklenebilir. `--workers` paralel süreç sayısını, `--limit N` deneme için ilk N makaleyi belirler.
+`ingest-local` tek bir büyük manifest yerine kategoriye göre bölünmüş birkaç dosya yazar: `...-local-brakes.json` (fren ile ilgili her makale, kategorisi ne olursa olsun), `...-local-powertrain.json`, `...-local-chassis-body.json`, `...-local-electrical-comfort.json`, `...-local-general.json` ve eşleşmeyen kategoriler için `...-local-other.json`. Her dosya kendi başına geçerli bir `schema_version=1` manifestidir; `chunk`/`extract`/`ingest` komutlarına ayrı ayrı verilebilir. Sayıları (makale, elenen sayfa, hata, hangi makale hangi dosyaya gitti) `...-local-report.json` dosyasına, `manifests` ve `groups` alanlarında yazar. Lemon her makaleyi iki kez içerir; `Repair and Diagnosis (Single Page)` kopyası atlanır. Farklı varyant/trim uyarısı taşıyan sayfalar (ör. Corolla Hybrid işçilik süreleri) varsayılan olarak alınmaz; `--include-other-variants` ile eklenebilir. `--workers` paralel süreç sayısını, `--limit N` deneme için ilk N makaleyi belirler.
 
 Her makale için sayfanın breadcrumb'ından orijinal Lemon URL'si hesaplanır (internete bağlanılmaz). Bu URL Neo4j'deki kılavuz kimliği ve sohbet ekranındaki kaynak bağlantısı olarak kullanılır.
 

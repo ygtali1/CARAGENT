@@ -77,10 +77,19 @@ Veri, Lemon'dan indirilip çıkarılmış `.zip` klasöründen (`index.html` + `
 .\.venv\Scripts\python.exe main.py ingest-local "data/2024 Toyota Corolla LE"
 ```
 
-Üretilen çıktılar:
+Üretilen çıktılar (tek büyük manifest yerine kategoriye göre bölünmüş birkaç dosya):
 
-- `data/processed/toyota-corolla-le-2024-local.json`: parse edilmiş araç/kılavuz/sayfa manifesti,
-- `data/processed/toyota-corolla-le-2024-local-report.json`: makale, elenen sayfa ve hata sayıları.
+- `data/processed/toyota-corolla-le-2024-local-brakes.json`: fren ile ilgili her makale (kategorisi
+  "Brakes" olanlar, ayrıca başlığında/bölümünde fren geçen diğer kategorilerdeki makaleler),
+- `...-local-powertrain.json`, `...-local-chassis-body.json`, `...-local-electrical-comfort.json`,
+  `...-local-general.json`: kalan kategoriler, ilgili sistemlere göre gruplanmış,
+- `...-local-other.json`: eşleşmeyen kategoriler,
+- `data/processed/toyota-corolla-le-2024-local-report.json`: makale, elenen sayfa ve hata sayıları,
+  `manifests` (grup → dosya yolu) ve `groups` (grup → makale sayısı) alanları.
+
+Her dosya kendi başına geçerli bir `schema_version=1` manifestidir; `chunk`, `extract`, `ingest` ve
+`rebuild-graph` komutlarına ayrı ayrı verilir. Gruplama `caragent/ingest.py` içindeki
+`CATEGORY_GROUPS` eşlemesiyle yapılır.
 
 Her makalenin kimliği, breadcrumb'dan hesaplanan orijinal Lemon URL'sidir; sohbet ekranındaki
 kaynak bağlantıları da bu URL'yi kullanır. Siteyi internetten tarayan eski kod

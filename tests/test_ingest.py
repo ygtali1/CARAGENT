@@ -100,6 +100,13 @@ def test_offline_breadcrumb_rebuilds_online_lemon_url():
         lemon_url_from_breadcrumb(breadcrumb, Vehicle("Camry", 2024, LEMON_MARKET))
 
 
+def _read_all_manifests(report) -> list[Manual]:
+    manuals = []
+    for manifest_path in report["manifests"].values():
+        manuals.extend(read_manifest(Path(manifest_path)))
+    return manuals
+
+
 def test_local_folder_ingest_skips_duplicates_and_other_variants_then_chunks(tmp_path):
     folder, output = tmp_path / "2024 Toyota Corolla LE", tmp_path / "local.json"
     _write_offline_folder(folder)
@@ -107,7 +114,8 @@ def test_local_folder_ingest_skips_duplicates_and_other_variants_then_chunks(tmp
     assert (report["articles"], report["single_page_export_skipped"],
             report["other_variant_skipped"], report["no_text"], report["errors"]) == (1, 1, 1, 1, 0)
     assert report["complete"] is True
-    manuals = read_manifest(output)
+    assert set(report["manifests"]) == {"other"}
+    manuals = _read_all_manifests(report)
     manual = manuals[0]
     assert manual.key == ("https://lemon-manuals.la/Toyota/2024/Corolla%20LE/Repair%20and%20Diagnosis/"
                           "HVAC/Torque%20Specifications%20%5B11%2F2022%20-%20%5D/")
@@ -118,7 +126,9 @@ def test_local_folder_ingest_skips_duplicates_and_other_variants_then_chunks(tmp
     assert chunks and chunks[0].source == manual.key
     included = ingest_lemon_folder(folder, output, workers=1, include_other_variants=True)
     assert included["articles"] == 2 and included["other_variant_skipped"] == 0
-    other = next(m for m in read_manifest(output) if m.title.startswith("Brake"))
+    assert set(included["manifests"]) == {"other", "brakes"}
+    other = next(m for m in read_manifest(Path(included["manifests"]["brakes"]))
+                 if m.title.startswith("Brake"))
     assert "Corolla Hybrid" in other.pages[0].text
 
 
@@ -132,7 +142,8 @@ def test_local_folder_ingest_limit_counts_articles_and_cli_has_no_url_crawl(tmp_
     report = ingest_lemon_folder(folder, output, workers=1, limit=1)
     assert report["articles"] == 1 and report["complete"] is False
     assert main(["ingest-local", str(folder), "--output", str(output), "--workers", "1"]) == 0
-    assert len(read_manifest(output)) == 2
+    assert len(read_manifest(output.with_name("local-other.json"))) == 1
+    assert len(read_manifest(output.with_name("local-brakes.json"))) == 1
     with pytest.raises(SystemExit):
         main(["crawl"])
 

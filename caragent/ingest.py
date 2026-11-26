@@ -10,7 +10,7 @@ from bs4 import BeautifulSoup
 from pypdf import PdfReader
 
 from .config import ROOT
-from .models import Manual, Page, Vehicle, normalize
+from .models import Manual, Page, Vehicle, components, normalize
 
 DEFAULT_LEMON_FOLDER = ROOT / "data" / "2024 Toyota Corolla LE"
 LEMON_MARKET = "Lemon dataset (market unspecified)"
@@ -18,6 +18,39 @@ LEMON_MARKET = "Lemon dataset (market unspecified)"
 SINGLE_PAGE_EXPORT = "Repair and Diagnosis (Single Page)"
 # Offline breadcrumbs start with Home > Make > Year > Model; later parts are the online path.
 _BREADCRUMB_VEHICLE_PARTS = 4
+
+# Most manuals sit under "Repair and Diagnosis > <system>"; everything else (Labor Times,
+# Specifications, ...) uses its own top-level name as the category. Grouping keeps the output
+# manageable (a handful of files instead of one per Lemon category) while brake content always
+# gets its own file regardless of which category or top-level section it was filed under.
+CATEGORY_GROUPS = {
+    "Brakes": "brakes",
+    "Engine Performance": "powertrain",
+    "Engine Mechanical": "powertrain",
+    "Transmission": "powertrain",
+    "Drivelines & Axles": "powertrain",
+    "Hybrid/Electric Powertrain": "powertrain",
+    "Body & Frame": "chassis_body",
+    "Suspension": "chassis_body",
+    "Steering": "chassis_body",
+    "Restraints": "chassis_body",
+    "Accessories & Equipment": "electrical_comfort",
+    "Electrical": "electrical_comfort",
+    "Heating, Ventilation & A/C (HVAC)": "electrical_comfort",
+    "General Information": "general",
+    "Maintenance": "general",
+    "Quick Lookups": "general",
+}
+
+
+def category_group(section_parts: list[str], title: str) -> str:
+    """Pick the split-manifest file for an article from its breadcrumb category and title."""
+    top = section_parts[0] if section_parts else ""
+    category = (section_parts[1] if top == "Repair and Diagnosis" and len(section_parts) > 1
+                else top)
+    if "brake" in components(f"{category} {title}"):
+        return "brakes"
+    return CATEGORY_GROUPS.get(category, "other")
 
 
 def canonical_url(url: str) -> str:
@@ -216,7 +249,7 @@ def ingest_lemon_folder(folder: Path, output: Path | None = None, *,
         f"{vehicle.make}-{vehicle.model}-{vehicle.year}-local".casefold().replace(" ", "-") + ".json")
     output.parent.mkdir(parents=True, exist_ok=True)
 
-    manuals, errors, by_key = [], [], {}
+    manuals, errors, by_key, groups = [], [], {}, {}
     counts = {"articles": 0, "no_text": 0, "other_variant_skipped": 0,
               "single_page_export_skipped": 0, "duplicate_skipped": 0, "key_collisions": 0,
               "errors": 0}
@@ -257,12 +290,15 @@ def ingest_lemon_folder(folder: Path, output: Path | None = None, *,
                 key = f"{url}#{relative_path}"
             by_key[key] = page["text"]
             page = {**page, "url": url}
-            manuals.append({"key": key, "title": page["title"], "vehicle": asdict(vehicle),
-                            "language": "en", "source": url,
-                            "section": " > ".join(breadcrumb[_BREADCRUMB_VEHICLE_PARTS:-1]),
-                            "local_file": relative_path,
-                            "other_variant": status == "other_variant",
-                            "pages": [page]})
+            section_parts = breadcrumb[_BREADCRUMB_VEHICLE_PARTS:-1]
+            manual = {"key": key, "title": page["title"], "vehicle": asdict(vehicle),
+                     "language": "en", "source": url,
+                     "section": " > ".join(section_parts),
+                     "local_file": relative_path,
+                     "other_variant": status == "other_variant",
+                     "pages": [page]}
+            manuals.append(manual)
+            groups.setdefault(category_group(section_parts, page["title"]), []).append(manual)
             if limit and len(manuals) >= limit:
                 break
     finally:
@@ -272,17 +308,23 @@ def ingest_lemon_folder(folder: Path, output: Path | None = None, *,
     counts["errors"] = len(errors)
     if not manuals:
         raise ValueError("Klasörde metin içeren makale bulunamadı.")
+    manifests, group_counts = {}, {}
+    for group in sorted(groups):
+        group_manuals = groups[group]
+        group_path = output.with_name(f"{output.stem}-{group}{output.suffix}")
+        payload = {"schema_version": 1,
+                   "local_import": {"folder": str(folder), "group": group,
+                                    "articles": len(group_manuals)},
+                   "manuals": group_manuals}
+        group_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        manifests[group] = str(group_path)
+        group_counts[group] = len(group_manuals)
     report = {"folder": str(folder), "vehicle": asdict(vehicle), "files": done,
               **counts, "complete": done == len(jobs) and not errors,
               "elapsed_seconds": round(time.monotonic() - started, 3),
               "settings": {"include_other_variants": include_other_variants,
                            "workers": workers, "limit": limit},
-              "errors_sample": errors[:50], "manifest": str(output)}
-    payload = {"schema_version": 1,
-               "local_import": {key: report[key] for key in
-                                ("folder", "files", "complete", "articles", "errors", "settings")},
-               "manuals": manuals}
-    output.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+              "errors_sample": errors[:50], "manifests": manifests, "groups": group_counts}
     output.with_name(output.stem + "-report.json").write_text(
         json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     return report
