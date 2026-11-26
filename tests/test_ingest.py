@@ -7,8 +7,8 @@ from pypdf import PdfWriter
 
 import httpx
 
-from caragent.ingest import (CrawlConfig, cache_is_fresh, canonical_url, in_scope,
-                             is_crawlable_directory, parse_html, read_manifest,
+from caragent.ingest import (CrawlConfig, Layer2ManifestWriter, cache_is_fresh, canonical_url,
+                             in_scope, is_crawlable_directory, parse_html, read_manifest,
                              request_with_retries)
 from caragent.models import Manual, Page, Vehicle, components, resolve_chunking, split_text
 from caragent.tuning import compare_chunking
@@ -117,12 +117,82 @@ def test_unlimited_vehicle_crawl_parses_all_sections_and_marks_manifest_complete
     output_path = tmp_path / "processed" / "complete.json"
     from caragent.ingest import crawl_lemon
     report = crawl_lemon(root, max_pages=0, max_requests=0, delay=0.5, output=output_path)
-    manifest = json.loads(output_path.read_text(encoding="utf-8"))
+    index_path = Path(report["manifest"])
+    manifest = json.loads(index_path.read_text(encoding="utf-8"))
     assert report["complete"] is True and report["articles"] == 3
-    assert manifest["crawl"]["complete"] is True
-    assert {manual["title"] for manual in manifest["manuals"]} == {
+    assert index_path == output_path.with_suffix("") / "index.json"
+    assert not output_path.exists()
+    assert manifest["layout"] == "layer2" and manifest["crawl"]["complete"] is True
+    assert manifest["sections"] == [{
+        "id": "_above-layer-2",
+        "parent": "",
+        "name": "",
+        "path": [],
+        "file": "_above-layer-2.json",
+        "manual_count": 3,
+    }]
+    manuals = read_manifest(output_path)
+    assert {manual.title for manual in manuals} == {
         "Engine article", "Labor overview", "Brake labor article"
     }
+
+
+def _article(url, title):
+    return {
+        "key": url,
+        "title": title,
+        "vehicle": {
+            "model": "Corolla LE",
+            "year": 2024,
+            "market": "Lemon dataset (market unspecified)",
+            "make": "Toyota",
+        },
+        "language": "en",
+        "source": url,
+        "pages": [{
+            "number": 1,
+            "text": title + " fixture text for the layer-2 manifest reader.",
+            "title": title,
+            "url": url,
+            "images": [],
+        }],
+    }
+
+
+def test_layer2_manifest_folds_aliases_and_rewrites_only_that_section(tmp_path):
+    root = "https://lemon-manuals.la/Toyota/2024/Corolla%20LE/"
+    output_path = tmp_path / "toyota-corolla-le-2024.json"
+    output_path.write_text('{"schema_version": 1, "manuals": []}', encoding="utf-8")
+    hydraulic = _article(root + "Repair%20and%20Diagnosis/Brakes/Mechanical%20-%20Hydraulic/Fluid/", "Hydraulic")
+    traction = _article(root + "Repair%20and%20Diagnosis/Brakes/Traction%20Control/Bleeding/", "Traction")
+    another = _article(root + "Repair%20and%20Diagnosis/Brakes/Mechanical%20-%20Hydraulic/Lines/", "Lines")
+    shallow = _article(root + "Labor%20Times/", "Labor overview")
+    writer = Layer2ManifestWriter(output_path)
+    crawl = {"root": root, "complete": False, "visited": 1, "errors": 0}
+    writer.add(hydraulic, crawl)
+    writer.add(traction, crawl)
+    bundle = output_path.with_suffix("")
+    hydraulic_path = bundle / "brakes" / "mechanical-hydraulic.json"
+    antilock_path = bundle / "brakes" / "anti-lock-brakes.json"
+    antilock_mtime = antilock_path.stat().st_mtime_ns
+    writer.add(another, crawl)
+    writer.add(shallow, {**crawl, "complete": True, "visited": 4})
+    assert not output_path.exists()
+    assert antilock_path.stat().st_mtime_ns == antilock_mtime
+    antilock = json.loads(antilock_path.read_text(encoding="utf-8"))
+    assert antilock["section"]["name"] == "Anti-Lock Brakes"
+    assert [item["title"] for item in antilock["manuals"]] == ["Traction"]
+    assert [item["title"] for item in json.loads(hydraulic_path.read_text(encoding="utf-8"))["manuals"]] == [
+        "Hydraulic", "Lines",
+    ]
+    assert read_manifest(antilock_path)[0].title == "Traction"
+    reread = read_manifest(output_path)
+    assert [manual.title for manual in reread] == ["Labor overview", "Traction", "Hydraulic", "Lines"]
+    fresh = Layer2ManifestWriter(output_path)
+    fresh.add(_article(root + "Repair%20and%20Diagnosis/Steering/Steering%20Column/Removal/", "Column"), crawl)
+    assert not hydraulic_path.exists()
+    assert not antilock_path.exists()
+    assert [manual.title for manual in read_manifest(bundle)] == ["Column"]
 
 
 def test_chunking_covers_text_without_crossing_pages():

@@ -84,18 +84,30 @@ def test_search_parameterizes_filters_and_preserves_source_metadata():
 
     def query(cypher, **params):
         calls.append((cypher, params))
-        return [source] if len(calls) == 1 else []
+        if "fulltext" in cypher:
+            return [source] if sum("fulltext" in item[0] for item in calls) == 1 else []
+        if "UNWIND" in cypher:
+            return []
+        return [{
+            "id": "engine-mechanical/lubrication-system",
+            "name": "Lubrication System",
+            "parent": "Engine Mechanical",
+            "path": ["Engine Mechanical", "Lubrication System"],
+            "aliases": ["oil", "yağ", "lubrication", "engine", "motor"],
+        }]
 
     store._query = query
     result = store.search("engine oil", model="Corolla LE", year=2024,
                           manual_id="manual-1", page_number=7, limit=3)
 
     assert result == [source]
-    cypher, params = calls[0]
+    cypher, params = next(item for item in calls if "fulltext" in item[0])
     assert "Corolla LE" not in cypher and "manual-1" not in cypher
     assert params["model"] == "Corolla LE" and params["year"] == 2024
     assert params["manual"] == "manual-1" and params["page"] == 7
     assert "manual_source" in cypher and "chunk_id" in cypher and "page_id" in cypher
+    assert "size($section_ids)=0 OR EXISTS" in cypher
+    assert "engine-mechanical/lubrication-system" in params["section_ids"]
 
 
 def test_domain_facts_parse_typed_relationship_evidence():
@@ -119,11 +131,19 @@ def test_domain_facts_parse_typed_relationship_evidence():
 
 def test_retrieve_combines_text_and_graph_evidence_without_duplicate_chunks():
     store = object.__new__(GraphStore)
-    store.search = lambda *_args: [
-        {"chunk_id": "text-1", "reason": "text_match"},
-        {"chunk_id": "shared", "reason": "text_match"},
-        {"chunk_id": "text-2", "reason": "text_match"},
+    text_rows = [
+        {"chunk_id": "text-1", "id": "text-1", "reason": "text_match"},
+        {"chunk_id": "shared", "id": "shared", "reason": "text_match"},
+        {"chunk_id": "text-2", "id": "text-2", "reason": "text_match"},
     ]
+
+    def query(cypher, **_params):
+        if "fulltext" in cypher:
+            return text_rows
+        return []
+
+    store.section_catalog = lambda: []
+    store._query = query
     store.domain_facts = lambda *_args, **_kwargs: [
         {"type": "APPLIES_TO",
          "evidence": [{"chunk_id": "shared"}, {"chunk_id": "fact-1"}]},
@@ -137,6 +157,14 @@ def test_retrieve_combines_text_and_graph_evidence_without_duplicate_chunks():
 
     assert [row["chunk_id"] for row in result["sources"]] == ["text-1", "shared", "fact-1"]
     assert result["plan"]["graph_facts"] == 1
+
+
+def test_retrieve_skips_blank_lucene_query():
+    store = object.__new__(GraphStore)
+    store.section_catalog = lambda: (_ for _ in ()).throw(AssertionError("katalog okunmamalı"))
+    result = store.retrieve("nedir", "vehicle-1")
+    assert result["sources"] == []
+    assert result["plan"]["section_scope"] == "vehicle"
 
 
 @pytest.mark.parametrize("field,value,message", [

@@ -159,7 +159,7 @@ def test_chunks_are_enriched_with_car6_question_context():
 
     assert {"warnings", "tires_brakes", "driver_assistance"} <= set(
         item.question_categories)
-    assert {"tires_tpms", "driver_assistance"} <= set(item.systems)
+    assert item.systems == ()
     assert item.priority == "P0"
     assert "question-aware-v6" in ChunkingConfig().signature
 

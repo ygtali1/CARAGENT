@@ -56,7 +56,7 @@ function routeElement(plan) {
   const priority = document.createElement("span"); priority.className = `priority ${plan.priority || "P2"}`; priority.textContent = plan.priority || "P2";
   top.append(intent, priority); wrap.append(top);
   const chips = document.createElement("div"); chips.className = "route-chips";
-  const values = [...(plan.category_titles || plan.categories || []), ...(plan.systems || [])].slice(0, 6);
+  const values = [...(plan.category_titles || plan.categories || []), ...(plan.section_names || [])].slice(0, 6);
   for (const value of values) { const chip = document.createElement("span"); chip.textContent = value; chips.append(chip); }
   if (values.length) wrap.append(chips);
   const metrics = document.createElement("p"); metrics.className = "route-metrics";

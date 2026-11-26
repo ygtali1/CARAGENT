@@ -123,18 +123,25 @@ def test_follow_up_uses_previous_topic_but_new_topic_does_not():
 
 
 def test_question_plan_routes_car6_categories_systems_and_intent():
-    plan = question_plan("Lastik basınç uyarısı yanarsa neden olur?")
+    tires = {"id": "suspension/wheels-tire-system", "name": "Wheels & Tire System",
+             "parent": "Suspension", "path": ["Suspension", "Wheels & Tire System"]}
+    plan = question_plan("Lastik basınç uyarısı yanarsa neden olur?", sections=[tires])
     assert plan["intent"] == "troubleshooting"
     assert {"warnings", "tires_brakes"} <= set(plan["categories"])
-    assert "tires_tpms" in plan["systems"]
+    assert plan["systems"] == ["suspension/wheels-tire-system"]
+    assert plan["section_names"] == ["Suspension / Wheels & Tire System"]
     assert plan["priority"] == "P0"
 
 
 def test_question_plan_promotes_safety_symptoms_to_troubleshooting():
-    plan = question_plan("Direksiyon ağırlaşması veya direksiyon kaybı olursa ne yapmalıyım?")
+    steering = {"id": "steering/manual-steering", "name": "Manual Steering",
+                "parent": "Steering", "path": ["Steering", "Manual Steering"]}
+    plan = question_plan("Direksiyon ağırlaşması veya direksiyon kaybı olursa ne yapmalıyım?",
+                         sections=[steering])
     assert plan["intent"] == "troubleshooting"
     assert "warnings" in plan["categories"]
-    assert "steering" in plan["systems"]
+    assert plan["systems"] == ["steering/manual-steering"]
+    assert plan["section_names"] == ["Steering / Manual Steering"]
     assert plan["priority"] == "P0"
 
 

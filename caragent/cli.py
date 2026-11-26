@@ -82,9 +82,17 @@ def main(argv=None):
     add_crawl_options(setup)
     add_chunk_options(setup)
     subs.add_parser("init", help="Mevcut Neo4j veritabanında graph şemasını oluştur")
+    sections = subs.add_parser("link-sections", help="Mevcut makaleleri kat-2 bölüm köklerine bağla")
+    sections.add_argument("--archive", type=Path)
+    local = subs.add_parser("ingest-local", help="Yerel Lemon arşivinden grafı sıfırlayıp yeniden kur")
+    local.add_argument("--archive", type=Path)
+    local.add_argument("--workers", type=int, default=0, help="0 işlemci sayısı kadar")
+    local.add_argument("--batch-size", type=int, default=150)
+    add_chunk_options(local)
     crawl = subs.add_parser("crawl", help="Lemon Manuals Toyota sayfalarını indir")
     crawl.add_argument("--url", default=DEFAULT_LEMON_URL)
-    crawl.add_argument("--output", type=Path)
+    crawl.add_argument("--output", type=Path,
+                       help="Kat-2 paketinin adı. .json verilirse dev dosya yerine aynı adlı klasör yazılır")
     add_crawl_options(crawl)
     ingest = subs.add_parser("ingest", help="JSON manifesti graph'a aktar")
     ingest.add_argument("manifest", type=Path)
@@ -140,6 +148,26 @@ def main(argv=None):
             return 0
         if args.command == "crawl":
             output(crawl_lemon(args.url, output=args.output, **crawl_arguments(args)))
+            return 0
+        if args.command == "link-sections":
+            from .lemon_sections import FULL_TREE_RELATIVE, page_section_links
+            settings = Settings.load()
+            store = GraphStore(settings)
+            store.verify()
+            chosen = (args.archive or (ROOT / FULL_TREE_RELATIVE)).resolve()
+            tree_path = chosen / "pages" / "3.html" if chosen.is_dir() else chosen
+            payload = page_section_links(tree_path.read_text(encoding="utf-8"))
+            output(store.link_sections(payload["sections"], payload["links"]))
+            return 0
+        if args.command == "ingest-local":
+            from .local_lemon import LOCAL_ARCHIVE, default_workers, load_local_archive
+            settings = Settings.load()
+            store = GraphStore(settings)
+            archive = (args.archive or (ROOT / LOCAL_ARCHIVE)).resolve()
+            workers = args.workers or default_workers()
+            chunking = resolve_chunking(args.chunk_strategy, args.chunk_size, args.chunk_overlap)
+            output(load_local_archive(store, archive, workers=workers, chunking=chunking,
+                                      batch_size=args.batch_size))
             return 0
         if args.command == "benchmark-chunks":
             manuals = read_manifest(args.manifest.resolve())

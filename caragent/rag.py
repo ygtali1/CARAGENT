@@ -1,20 +1,23 @@
 import json
 import re
 import httpx
+from .lemon_sections import section_label
 from .models import (QUESTION_TAXONOMY, components, question_context,
                      question_intent)
 
 
-def question_plan(question, history=None):
+def question_plan(question, history=None, sections=None):
     resolved = retrieval_question(question, history or [])
-    categories, systems, priority = question_context(resolved)
+    categories, systems, priority = question_context(resolved, sections)
     intent = question_intent(resolved, categories)
+    names_by_id = {section["id"]: section_label(section) for section in sections or []}
     return {
         "query": resolved,
         "intent": intent,
         "categories": categories,
         "category_titles": [QUESTION_TAXONOMY[item]["title"] for item in categories],
         "systems": systems,
+        "section_names": [names_by_id[item] for item in systems if item in names_by_id][:6],
         "priority": priority,
     }
 
@@ -157,7 +160,8 @@ def _guarded_safety_answer(plan, sources):
 
 def ask(store, settings, question, vehicle_id, limit=5, mode=None, history=None):
     history = history or []
-    plan = question_plan(question, history)
+    sections = store.section_catalog() if hasattr(store, "section_catalog") else None
+    plan = question_plan(question, history, sections)
     if re.fullmatch(r"\s*(merhaba|selam|hello|hi|teşekkürler|tesekkurler)[!.\s]*", question.casefold()):
         return {"answer": "Merhaba! Seçtiğin Toyota'nın kılavuzları hakkında konuşabiliriz. Hangi konuyu merak ediyorsun?",
                 "mode": "conversation", "sources": [], "warning": None,
@@ -186,7 +190,8 @@ def ask(store, settings, question, vehicle_id, limit=5, mode=None, history=None)
         context = "Bu mesaj için seçilen aracın arşivinde eşleşen kaynak yok. Teknik bilgi veya kaynak numarası üretme; belirsizliği açıkla ve kullanıcıya netleştirme sorusu sor."
     route = (f"Niyet: {plan['intent']}; öncelik: {plan['priority']}; "
              f"kategoriler: {', '.join(plan['category_titles']) or 'genel'}; "
-             f"sistemler: {', '.join(plan['systems']) or 'belirlenmedi'}")
+             f"bölümler: {', '.join((plan.get('section_names') or [])[:6]) or 'seçilmedi'}; "
+             f"arama kapsamı: {plan.get('section_scope', 'vehicle')}")
     route_instruction = {
         "troubleshooting": ("Belirtiyi doğrudan ele al. Kaynaktaki güvenlik sonucunu, olası nedenleri "
                             "kesin teşhis gibi sunmadan ve somut sonraki adımı açıkça belirt."),

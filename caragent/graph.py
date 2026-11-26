@@ -8,6 +8,7 @@ from neo4j.exceptions import DriverError
 from .entity_extractor import (ENTITY_TYPES, RELATIONSHIP_ENDPOINTS, RELATIONSHIP_TYPES,
                                SCHEMA_VERSION, ExtractionResult, ExtractedEntity,
                                ExtractedRelationship)
+from .lemon_sections import section_label, section_matches
 from .models import (COMPONENTS, QUESTION_TAXONOMY, ChunkingConfig, Manual,
                      chunks_for_manual, components, question_context,
                      question_intent, stable_id)
@@ -109,8 +110,8 @@ class GraphStore:
             raise GraphStoreError(
                 f"Neo4j şeması hazırlanamadı ({type(exc).__name__}).") from exc
 
-    def ingest(self, manual: Manual, chunking: ChunkingConfig | None = None) -> dict:
-        chunking = chunking or ChunkingConfig()
+    @staticmethod
+    def _prepare_manual(manual: Manual, chunking: ChunkingConfig):
         rows, chunk_rows = [], []
         for page in manual.pages:
             page_id = stable_id(manual.id, page.number)
@@ -131,14 +132,85 @@ class GraphStore:
             previous_by_page[chunk.page_id] = chunk.id
         if not chunk_rows:
             raise ValueError("İçe aktarılabilir metin parçası yok.")
+        return manual, rows, chunk_rows, manual.content_hash_for(chunking)
+
+    def ingest(self, manual: Manual, chunking: ChunkingConfig | None = None) -> dict:
+        chunking = chunking or ChunkingConfig()
+        prepared = self._prepare_manual(manual, chunking)
         try:
             with self.driver.session(database=self.settings.database) as session:
-                return session.execute_write(self._write_manual, manual, rows, chunk_rows,
-                                             manual.content_hash_for(chunking))
+                return session.execute_write(self._write_manual, *prepared)
         except (DriverError, OSError) as exc:
             raise GraphStoreError(
                 f"{manual.title!r} Neo4j transaction'ı tamamlanamadı ({type(exc).__name__})."
             ) from exc
+
+    def ingest_many(self, manuals, chunking: ChunkingConfig | None = None, batch_size=100,
+                    progress=None) -> dict:
+        """Write many manuals in batches so a local archive does not open one transaction each."""
+        chunking = chunking or ChunkingConfig()
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+            raise ValueError("Toplu yazma boyutu en az 1 olmalı.")
+        prepared, skipped = [], 0
+        for manual in manuals:
+            try:
+                prepared.append(self._prepare_manual(manual, chunking))
+            except ValueError:
+                skipped += 1
+        imported = unchanged = pages = chunks = 0
+        total = len(prepared)
+        try:
+            with self.driver.session(database=self.settings.database) as session:
+                for start in range(0, total, batch_size):
+                    batch = prepared[start:start + batch_size]
+                    counts = session.execute_write(self._write_prepared_batch, batch)
+                    imported += counts["imported"]
+                    unchanged += counts["unchanged"]
+                    pages += counts["pages"]
+                    chunks += counts["chunks"]
+                    if progress:
+                        progress(min(start + batch_size, total), total)
+        except (DriverError, OSError) as exc:
+            raise GraphStoreError(
+                f"Toplu Neo4j yazımı tamamlanamadı ({type(exc).__name__})."
+            ) from exc
+        return {"imported": imported, "unchanged": unchanged, "skipped": skipped,
+                "pages": pages, "chunks": chunks}
+
+    def link_sections(self, sections, links, batch_size=1000) -> dict:
+        """Replace section links in one transaction so a partial write cannot commit."""
+        if not isinstance(sections, list) or not sections:
+            raise ValueError("Bölüm listesi boş olamaz.")
+        if not isinstance(links, list):
+            raise ValueError("Sayfa bağlantıları liste olmalı.")
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+            raise ValueError("Toplu bağ boyutu en az 1 olmalı.")
+        try:
+            with self.driver.session(database=self.settings.database) as session:
+                session.run("""CREATE CONSTRAINT caragent_section_id IF NOT EXISTS
+                    FOR (n:CaragentSection) REQUIRE n.id IS UNIQUE""").consume()
+                linked = session.execute_write(self._replace_section_links, sections, links)
+        except (DriverError, OSError) as exc:
+            raise GraphStoreError(
+                f"Bölüm bağları yazılamadı ({type(exc).__name__}).") from exc
+        return {"sections": len(sections), "candidate_links": len(links),
+                "linked_manuals": linked}
+
+    @staticmethod
+    def _replace_section_links(tx, sections, links):
+        tx.run("""UNWIND $sections AS row
+            MERGE (section:CaragentSection {id: row.id})
+            SET section.name = row.name, section.parent = row.parent,
+                section.path = row.path, section.aliases = row.aliases""",
+               sections=sections).consume()
+        tx.run("""MATCH (:CaragentManual)-[link:IN_SECTION]->(:CaragentSection)
+            DELETE link""").consume()
+        record = tx.run("""UNWIND $rows AS row
+            MATCH (manual:CaragentManual {source: row.source})
+            MATCH (section:CaragentSection {id: row.section_id})
+            MERGE (manual)-[:IN_SECTION]->(section)
+            RETURN count(manual) AS linked""", rows=links).single()
+        return record["linked"] if record else 0
 
     @staticmethod
     def _write_manual(tx, manual, pages, chunks, content_hash=None):
@@ -176,6 +248,19 @@ class GraphStore:
             MATCH (a:CaragentChunk {id:row.previous}), (b:CaragentChunk {id:row.id})
             MERGE (a)-[:NEXT]->(b)""", chunks=chunks).consume()
         return {"title": manual.title, "status": "imported", "pages": len(pages), "chunks": len(chunks)}
+
+    @staticmethod
+    def _write_prepared_batch(tx, prepared):
+        imported = unchanged = pages = chunks = 0
+        for manual, rows, chunk_rows, content_hash in prepared:
+            result = GraphStore._write_manual(tx, manual, rows, chunk_rows, content_hash)
+            pages += result["pages"]
+            chunks += result["chunks"]
+            if result["status"] == "imported":
+                imported += 1
+            else:
+                unchanged += 1
+        return {"imported": imported, "unchanged": unchanged, "pages": pages, "chunks": chunks}
 
     def reset(self) -> dict:
         """Delete only CARAGENT-owned graph nodes so the pipeline can be rebuilt safely."""
@@ -506,7 +591,7 @@ class GraphStore:
                 row["properties"], row["evidence"] = {}, []
         return rows
 
-    def _sources_for_chunk_ids(self, chunk_ids, vehicle_id):
+    def _sources_for_chunk_ids(self, chunk_ids, vehicle_id, section_ids=()):
         chunk_ids = list(dict.fromkeys(chunk_ids))
         if not chunk_ids:
             return []
@@ -514,18 +599,28 @@ class GraphStore:
             WITH rank, $ids[rank] AS chunk_id
             MATCH (v:CaragentVehicle {id:$vehicle})-[:HAS_MANUAL]->(m:CaragentManual)
                 -[:HAS_PAGE]->(p:CaragentPage)-[:HAS_CHUNK]->(c:CaragentChunk {id:chunk_id})
+            WHERE size($section_ids)=0 OR EXISTS {
+                MATCH (m)-[:IN_SECTION]->(sec:CaragentSection) WHERE sec.id IN $section_ids
+            }
             RETURN c.id AS id, c.id AS chunk_id, c.text AS text, c.title AS title,
                 p.id AS page_id, p.number AS page, p.url AS url, p.images AS images,
                 m.id AS manual_id, m.title AS manual_title, m.source AS manual_source,
                 m.language AS language, v.id AS vehicle_id,
                 v.model AS model, v.year AS year, v.market AS market,
                 1.0 / (rank + 1) AS score, 'graph_fact' AS reason
-            ORDER BY rank""", ids=chunk_ids, vehicle=vehicle_id)
+            ORDER BY rank""", ids=chunk_ids, vehicle=vehicle_id, section_ids=list(section_ids))
 
     def retrieve(self, question: str, vehicle_id: str, limit=5):
         """Orchestrate text, semantic taxonomy and typed graph-fact retrieval."""
-        categories, systems, priority = question_context(question)
-        text_sources = self.search(question, vehicle_id, limit)
+        categories, _systems, priority = question_context(question)
+        if not search_query(question):
+            return {
+                "sources": [], "facts": [],
+                "plan": {"categories": categories, "systems": [], "section_names": [],
+                         "priority": priority, "text_candidates": 0, "graph_facts": 0,
+                         "selected_sources": 0, "sections": [], "section_scope": "vehicle"},
+            }
+        text_sources, section_plan = self._scoped_search(question, vehicle_id, limit)
         facts = self.domain_facts(question, vehicle_id, limit=max(8, limit * 2))
         intent = question_intent(question, categories)
         if intent == "maintenance_interval":
@@ -542,7 +637,8 @@ class GraphStore:
         evidence_ids = [evidence["chunk_id"] for fact in facts
                         for evidence in fact.get("evidence", ())
                         if isinstance(evidence, dict) and evidence.get("chunk_id")]
-        fact_sources = self._sources_for_chunk_ids(evidence_ids, vehicle_id)
+        scope_ids = section_plan["sections"] if section_plan["section_scope"] == "section" else []
+        fact_sources = self._sources_for_chunk_ids(evidence_ids, vehicle_id, scope_ids)
 
         selected, seen = [], set()
         reserve = min(2, len(fact_sources))
@@ -564,9 +660,12 @@ class GraphStore:
         return {
             "sources": selected,
             "facts": facts,
-            "plan": {"categories": categories, "systems": systems, "priority": priority,
+            "plan": {"categories": categories, "systems": section_plan["sections"],
+                     "section_names": section_plan["section_names"], "priority": priority,
                      "text_candidates": len(text_sources),
-                     "graph_facts": len(facts), "selected_sources": len(selected)},
+                     "graph_facts": len(facts), "selected_sources": len(selected),
+                     "sections": section_plan["sections"],
+                     "section_scope": section_plan["section_scope"]},
         }
 
     def search(self, question: str, vehicle_id: str | None = None, limit=5, *,
@@ -589,11 +688,75 @@ class GraphStore:
                              ("manual_id", manual_id)):
             if value is not None and (not isinstance(value, str) or not value.strip()):
                 raise ValueError(f"{label} boş olmayan metin olmalı.")
+        rows, _section_plan = self._scoped_search(
+            question, vehicle_id, limit, model=model, year=year,
+            manual_id=manual_id, page_number=page_number)
+        return rows
+
+    def _scoped_search(self, question, vehicle_id, limit, *, model=None, year=None,
+                       manual_id=None, page_number=None):
+        """Search inside name-matched sections, then the whole vehicle if that is empty."""
         topics = components(question)
-        question_categories, question_systems, _ = question_context(question)
+        if not search_query(question):
+            return [], {"sections": [], "section_names": [], "section_scope": "vehicle"}
+        sections = self.section_catalog()
+        question_categories, section_ids, _priority = question_context(question, sections)
+        specific_ids = section_matches(question, sections)["specific_section_ids"]
         if "engine_oil" in topics and "engine" in topics:
             topics.remove("engine")
-        seeds = self._query("""CALL db.index.fulltext.queryNodes('caragent_chunks', $query)
+        seeds = self._text_seeds(
+            question, vehicle_id, limit, model, year, manual_id, page_number,
+            topics, question_categories, section_ids, specific_ids)
+        scope = "section" if section_ids else "vehicle"
+        if section_ids and not seeds:
+            seeds = self._text_seeds(
+                question, vehicle_id, limit, model, year, manual_id, page_number,
+                topics, question_categories, [], [])
+            scope = "vehicle"
+        names = self._section_names(sections, section_ids)
+        if not seeds:
+            return [], {"sections": section_ids, "section_names": names, "section_scope": scope}
+        neighbors = self._neighbor_seeds(
+            seeds, question, vehicle_id, limit, model, year, manual_id, page_number,
+            topics, section_ids if scope == "section" else [])
+        return seeds + neighbors, {"sections": section_ids, "section_names": names,
+                                   "section_scope": scope}
+
+    def section_catalog(self):
+        """Layer-2 sections currently stored on the vehicle graph."""
+        return self._query("""MATCH (section:CaragentSection)
+            RETURN section.id AS id, section.name AS name, section.parent AS parent,
+                section.path AS path, section.aliases AS aliases""")
+
+    @staticmethod
+    def _section_names(sections, section_ids) -> list[str]:
+        by_id = {section["id"]: section_label(section) for section in sections}
+        return [by_id[section_id] for section_id in section_ids if section_id in by_id][:6]
+
+    def drop_keyword_system_links(self) -> dict:
+        """Remove the old 12-label system edges without rewriting chunk text."""
+        try:
+            with self.driver.session(database=self.settings.database) as session:
+                relations = session.run("""MATCH (:CaragentChunk)-[link:ABOUT_SYSTEM]->(:CaragentQuestionSystem)
+                    RETURN count(link) AS deleted""").single()
+                session.run("""MATCH (:CaragentChunk)-[link:ABOUT_SYSTEM]->(:CaragentQuestionSystem)
+                    DELETE link""").consume()
+                nodes = session.run("""MATCH (system:CaragentQuestionSystem)
+                    WHERE NOT (system)--()
+                    RETURN count(system) AS deleted""").single()
+                session.run("""MATCH (system:CaragentQuestionSystem)
+                    WHERE NOT (system)--()
+                    DELETE system""").consume()
+        except (DriverError, OSError) as exc:
+            raise GraphStoreError(
+                f"Eski sistem bağları silinemedi ({type(exc).__name__}).") from exc
+        return {"deleted_relationships": relations["deleted"] if relations else 0,
+                "deleted_systems": nodes["deleted"] if nodes else 0}
+
+    def _text_seeds(self, question, vehicle_id, limit, model, year, manual_id, page_number,
+                    topics, question_categories, section_ids, specific_ids):
+        query = search_query(question)
+        return self._query("""CALL db.index.fulltext.queryNodes('caragent_chunks', $query)
             YIELD node AS c, score
             MATCH (v:CaragentVehicle)-[:HAS_MANUAL]->(m)-[:HAS_PAGE]->(p)-[:HAS_CHUNK]->(c)
             WHERE ($vehicle IS NULL OR v.id=$vehicle)
@@ -604,25 +767,31 @@ class GraphStore:
               AND (size($topics)=0 OR EXISTS {
                   MATCH (c)-[:MENTIONS]->(t:CaragentTopic) WHERE t.id IN $topics
               })
+              AND (size($section_ids)=0 OR EXISTS {
+                  MATCH (m)-[:IN_SECTION]->(sec:CaragentSection) WHERE sec.id IN $section_ids
+              })
             WITH c, p, m, v, score,
-                size([category IN c.question_categories WHERE category IN $question_categories]) AS category_hits,
-                size([system IN c.systems WHERE system IN $question_systems]) AS system_hits
+                size([category IN c.question_categories WHERE category IN $question_categories]) AS category_hits
+            OPTIONAL MATCH (m)-[:IN_SECTION]->(specific:CaragentSection)
+            WITH c, p, m, v, score, category_hits,
+                max(CASE WHEN specific.id IN $specific_ids THEN 0.35 ELSE 0.0 END) AS section_boost
             RETURN c.id AS id, c.id AS chunk_id, c.text AS text, c.title AS title,
                 p.id AS page_id, p.number AS page, p.url AS url, p.images AS images,
                 m.id AS manual_id, m.title AS manual_title, m.source AS manual_source,
                 m.language AS language, v.id AS vehicle_id,
                 v.model AS model, v.year AS year, v.market AS market,
-                score + category_hits * 0.25 + system_hits * 0.25 AS score,
+                score + category_hits * 0.25 + section_boost AS score,
                 'text_match' AS reason ORDER BY score DESC, id LIMIT $limit""",
                             query=query, vehicle=vehicle_id, model=model, year=year,
                             manual=manual_id, page=page_number, limit=limit, topics=topics,
-                            question_categories=question_categories,
-                            question_systems=question_systems)
-        if not seeds:
-            return []
-        # Expand actual graph relationships, keeping the selected vehicle and evidence provenance.
-        neighbors = self._query("""UNWIND $ids AS seed_id MATCH (seed:CaragentChunk {id:seed_id})
-            MATCH (seed)-[:NEXT|MENTIONS|ANSWERS|ABOUT_SYSTEM*1..2]-(c:CaragentChunk)
+                            question_categories=question_categories, section_ids=section_ids,
+                            specific_ids=specific_ids)
+
+    def _neighbor_seeds(self, seeds, question, vehicle_id, limit, model, year, manual_id,
+                        page_number, topics, section_ids):
+        query = search_query(question)
+        return self._query("""UNWIND $ids AS seed_id MATCH (seed:CaragentChunk {id:seed_id})
+            MATCH (seed)-[:NEXT|MENTIONS|ANSWERS*1..2]-(c:CaragentChunk)
             WHERE c.id <> seed.id AND NOT c.id IN $ids
               AND (c.manual_id=seed.manual_id OR size($topics)=0 OR EXISTS {
                   MATCH (c)-[:MENTIONS]->(t:CaragentTopic) WHERE t.id IN $topics
@@ -635,17 +804,20 @@ class GraphStore:
               AND ($manual IS NULL OR m.id=$manual)
               AND ($page IS NULL OR p.number=$page)
               AND any(term IN $terms WHERE toLower(c.text) CONTAINS term)
+              AND (size($section_ids)=0 OR EXISTS {
+                  MATCH (m)-[:IN_SECTION]->(sec:CaragentSection) WHERE sec.id IN $section_ids
+              })
             RETURN c.id AS id, c.id AS chunk_id, c.text AS text, c.title AS title,
                 p.id AS page_id, p.number AS page, p.url AS url, p.images AS images,
                 m.id AS manual_id, m.title AS manual_title, m.source AS manual_source,
                 m.language AS language, v.id AS vehicle_id,
                 v.model AS model, v.year AS year, v.market AS market, 0.0 AS score,
                 'graph_neighbor' AS reason ORDER BY id LIMIT $neighbor_limit""",
-                                ids=[s["id"] for s in seeds], vehicle=vehicle_id,
-                                model=model, year=year, manual=manual_id, page=page_number,
-                                topics=topics, neighbor_limit=min(2, limit),
-                                terms=re.findall(r'"([^\"]+)"', query))
-        return seeds + neighbors
+                            ids=[seed["id"] for seed in seeds], vehicle=vehicle_id,
+                            model=model, year=year, manual=manual_id, page=page_number,
+                            topics=topics, neighbor_limit=min(2, limit),
+                            section_ids=section_ids,
+                            terms=re.findall(r'"([^"]+)"', query))
 
     def graph_preview(self, vehicle_id: str):
         return self._query("""MATCH (v:CaragentVehicle {id:$vehicle})-[:HAS_MANUAL]->(m)

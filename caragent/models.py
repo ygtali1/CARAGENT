@@ -229,24 +229,6 @@ QUESTION_TAXONOMY = {
     },
 }
 
-QUESTION_SYSTEMS = {
-    "engine": ("engine", "motor"),
-    "lubrication": ("engine oil", "oil pressure", "lubrication", "motor yağı"),
-    "transmission": ("transmission", "cvt", "şanzıman"),
-    "brakes": ("brake", "abs", "fren"),
-    "tires_tpms": ("tire", "tyre", "wheel", "tpms", "lastik"),
-    "steering": ("steering", "direksiyon"),
-    "srs": ("airbag", "srs", "restraint", "hava yastığı"),
-    "driver_assistance": ("pre-collision", "pcs", "lane", "lta", "radar", "camera",
-                          "cruise control", "road sign"),
-    "multimedia": ("carplay", "android auto", "multimedia", "bluetooth", "audio", "screen"),
-    "keys_remote": ("smart key", "keyless", "key fob", "remote connect", "remote start",
-                    "immobilizer"),
-    "charging": ("battery", "charging system", "alternator", "akü"),
-    "cooling": ("coolant", "cooling system", "antifreeze"),
-}
-
-
 QUESTION_INTENT_HINTS = (
     ("recall", ("recall", "geri çağır", "geri cagir", "kampanya", "nhtsa")),
     ("maintenance_interval", ("ne zaman", "kaç km", "kac km", "kaç mil", "interval",
@@ -261,16 +243,23 @@ QUESTION_INTENT_HINTS = (
 )
 
 
-def question_context(text: str) -> tuple[list[str], list[str], str]:
-    """Classify a chunk with the CAR-6 question taxonomy without asserting a diagnosis."""
+def question_context(text: str, sections=None) -> tuple[list[str], list[str], str]:
+    """Classify a text with the CAR-6 categories and, when given, layer-2 sections.
+
+    The second value is the matched section ids. Without a section catalog the
+    caller gets an empty list; chunk text is not guessed into the old 12 labels.
+    """
     folded = normalize(text).casefold()
     contains = lambda alias: re.search(
         r"(?<!\w)" + re.escape(alias.casefold())
         + r"(?:y?[ıiuü]|n[ıiuü]|s[ıiuü]|[dt][ae]n|[dt][ae])?(?!\w)", folded) is not None
     categories = [category for category, spec in QUESTION_TAXONOMY.items()
                   if any(contains(alias) for alias in spec["aliases"])]
-    systems = [system for system, aliases in QUESTION_SYSTEMS.items()
-               if any(contains(alias) for alias in aliases)]
+    if sections:
+        from .lemon_sections import matching_section_ids
+        systems = matching_section_ids(text, sections)
+    else:
+        systems = []
     priorities = {"P0": 0, "P1": 1, "P2": 2}
     priority = min((QUESTION_TAXONOMY[item]["priority"] for item in categories),
                    key=priorities.get, default="P2")

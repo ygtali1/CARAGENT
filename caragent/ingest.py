@@ -13,6 +13,7 @@ import httpx
 from pypdf import PdfReader
 
 from .config import ROOT
+from .lemon_sections import ABOVE_LAYER2_SECTION_ID, article_section_path, section_id
 from .models import Manual, Page, Vehicle, normalize, stable_id
 
 DEFAULT_LEMON_URL = "https://lemon-manuals.la/Toyota/2024/Corolla%20LE/"
@@ -179,9 +180,140 @@ def parse_html(html: str, url: str) -> tuple[Page | None, list[str]]:
     return Page(1, text, title, url, images), links
 
 
+def manifest_locations(output: Path) -> tuple[Path, Path, Path | None]:
+    """Return the layer-2 bundle directory, its index, and a monolith path to retire.
+
+    A ``toyota-corolla-le-2024.json`` argument becomes the directory
+    ``toyota-corolla-le-2024`` so each layer-2 section can be rewritten alone.
+    """
+    if output.suffix.lower() == ".json" and output.name.lower() != "index.json":
+        bundle = output.with_suffix("")
+        return bundle, bundle / "index.json", output
+    if output.name.lower() == "index.json":
+        return output.parent, output, None
+    return output, output / "index.json", None
+
+
+def safe_bundle_file(bundle: Path, relative: str) -> Path:
+    """Resolve a section file and refuse paths that leave the bundle directory."""
+    if not isinstance(relative, str) or not relative or relative.startswith(("/", "\\")):
+        raise ValueError("Bölüm dosya yolu geçersiz: " + str(relative))
+    parts = Path(relative).parts
+    if any(part in {"", ".", ".."} for part in parts):
+        raise ValueError("Bölüm dosya yolu klasörün dışına çıkamaz: " + relative)
+    bundle_root = bundle.resolve()
+    target = bundle_root.joinpath(*parts)
+    if target != bundle_root and bundle_root not in target.parents:
+        raise ValueError("Bölüm dosya yolu klasörün dışına çıkamaz: " + relative)
+    return target
+
+
+def section_record(path: tuple[str, str] | None) -> dict:
+    """Describe the JSON file that stores one canonical layer-2 section."""
+    if path is None:
+        return {
+            "id": ABOVE_LAYER2_SECTION_ID,
+            "parent": "",
+            "name": "",
+            "path": [],
+            "file": ABOVE_LAYER2_SECTION_ID + ".json",
+        }
+    identifier = section_id(path)
+    return {
+        "id": identifier,
+        "parent": path[0],
+        "name": path[1],
+        "path": [path[0], path[1]],
+        "file": identifier + ".json",
+    }
+
+
+def write_json_file(path: Path, payload: dict) -> None:
+    """Atomically replace one JSON file so a crash cannot leave a partial document."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    temporary.replace(path)
+
+
+def clear_owned_sections(bundle: Path) -> None:
+    """Remove section files recorded by a previous layer-2 index in this bundle."""
+    index_path = bundle / "index.json"
+    if not index_path.is_file():
+        return
+    data = json.loads(index_path.read_text(encoding="utf-8"))
+    if data.get("layout") != "layer2":
+        raise ValueError("Kat-2 dışı index.json silinmedi: " + str(index_path))
+    for section in data.get("sections") or []:
+        relative = section.get("file") if isinstance(section, dict) else None
+        if not isinstance(relative, str):
+            continue
+        target = safe_bundle_file(bundle, relative)
+        if target.is_file():
+            target.unlink()
+    index_path.unlink()
+    for directory in sorted((item for item in bundle.rglob("*") if item.is_dir()), reverse=True):
+        try:
+            directory.rmdir()
+        except OSError:
+            continue
+
+
+def resolve_manifest_path(path: Path) -> Path:
+    """Accept a bundle directory, its index, a section file, or the retired monolith path.
+
+    When both ``name.json`` and ``name/index.json`` exist, the layer-2 bundle wins.
+    The monolith is the previous single-file layout and is not read again.
+    """
+    if path.is_dir():
+        index_path = path / "index.json"
+        if not index_path.is_file():
+            raise ValueError("Kat-2 manifest klasöründe index.json yok: " + str(path))
+        return index_path
+    if path.suffix.lower() == ".json" and path.name.lower() != "index.json":
+        index_path = path.with_suffix("") / "index.json"
+        if index_path.is_file():
+            return index_path
+    if path.is_file():
+        return path
+    raise ValueError("Manifest bulunamadı: " + str(path))
+
+
+def _load_layer2_index(index_path: Path, data: dict) -> dict:
+    """Inline the manuals from each section file so callers still see one list."""
+    sections = data.get("sections")
+    if not isinstance(sections, list):
+        raise ValueError("Kat-2 manifest sections listesi içermeli.")
+    manuals = []
+    bundle = index_path.parent
+    for section in sections:
+        if not isinstance(section, dict) or not isinstance(section.get("file"), str):
+            raise ValueError("Kat-2 bölüm kaydı file alanı içermeli.")
+        section_path = safe_bundle_file(bundle, section["file"])
+        if not section_path.is_file():
+            raise ValueError("Kat-2 bölüm dosyası yok: " + section["file"])
+        section_data = json.loads(section_path.read_text(encoding="utf-8"))
+        if section_data.get("schema_version") != 1 or not isinstance(section_data.get("manuals"), list):
+            raise ValueError("Bölüm dosyası schema_version=1 ve manuals listesi içermeli: " + section["file"])
+        recorded = section_data.get("section") if isinstance(section_data.get("section"), dict) else {}
+        if recorded.get("id") != section.get("id"):
+            raise ValueError("Bölüm dosyasının kimliği index ile eşleşmiyor: " + section["file"])
+        manuals.extend(section_data["manuals"])
+    return {**data, "manuals": manuals}
+
+
 def read_manifest(path: Path) -> list[Manual]:
+    path = resolve_manifest_path(path)
     data = json.loads(path.read_text(encoding="utf-8"))
-    if data.get("schema_version") != 1 or not isinstance(data.get("manuals"), list):
+    if data.get("schema_version") != 1:
+        raise ValueError("Manifest schema_version=1 ve manuals listesi içermeli.")
+    if data.get("layout") == "layer2":
+        data = _load_layer2_index(path, data)
+    if not isinstance(data.get("manuals"), list):
         raise ValueError("Manifest schema_version=1 ve manuals listesi içermeli.")
     manuals = []
     for item in data["manuals"]:
@@ -220,6 +352,95 @@ def read_manifest(path: Path) -> list[Manual]:
     return manuals
 
 
+class Layer2ManifestWriter:
+    """Store a crawl as one JSON file per canonical layer-2 section.
+
+    Each new article rewrites only its own section file and the small index.
+    The previous monolith is removed after the first successful section write.
+    """
+
+    def __init__(self, output: Path):
+        self.bundle, self.index_path, self.legacy_path = manifest_locations(output)
+        self.grouped: dict[str, dict] = {}
+        self._prepared = False
+
+    def __len__(self) -> int:
+        return sum(len(bucket["manuals"]) for bucket in self.grouped.values())
+
+    def prepare(self) -> None:
+        if self._prepared:
+            return
+        self.bundle.mkdir(parents=True, exist_ok=True)
+        clear_owned_sections(self.bundle)
+        self._prepared = True
+
+    def retire_legacy(self) -> None:
+        if self.legacy_path is not None and self.legacy_path.is_file():
+            self.legacy_path.unlink()
+
+    def add(self, manual: dict, crawl: dict) -> str:
+        """Append one article and rewrite only the section file that owns it."""
+        self.prepare()
+        section_identifier = self._append(manual)
+        self.write_section(section_identifier)
+        self.write_index(crawl)
+        self.retire_legacy()
+        return section_identifier
+
+    def write_manuals(self, manuals: list[dict], crawl: dict) -> None:
+        """Rewrite every section once. Used when an existing monolith is split."""
+        self.prepare()
+        for manual in manuals:
+            self._append(manual)
+        for section_identifier in self.grouped:
+            self.write_section(section_identifier)
+        self.write_index(crawl)
+        self.retire_legacy()
+
+    def _append(self, manual: dict) -> str:
+        source = manual.get("key") or manual.get("source") or ""
+        record = section_record(article_section_path(str(source)))
+        bucket = self.grouped.get(record["id"])
+        if bucket is None:
+            bucket = {"section": record, "manuals": []}
+            self.grouped[record["id"]] = bucket
+        bucket["manuals"].append(manual)
+        return record["id"]
+
+    def write_section(self, section_identifier: str) -> None:
+        bucket = self.grouped[section_identifier]
+        section = bucket["section"]
+        payload = {
+            "schema_version": 1,
+            "layout": "layer2-section",
+            "section": {
+                "id": section["id"],
+                "parent": section["parent"],
+                "name": section["name"],
+                "path": list(section["path"]),
+            },
+            "manuals": bucket["manuals"],
+        }
+        write_json_file(safe_bundle_file(self.bundle, section["file"]), payload)
+
+    def write_index(self, crawl: dict) -> None:
+        sections = []
+        manual_count = 0
+        for section_identifier in sorted(self.grouped):
+            bucket = self.grouped[section_identifier]
+            count = len(bucket["manuals"])
+            manual_count += count
+            sections.append({**bucket["section"], "manual_count": count})
+        write_json_file(self.index_path, {
+            "schema_version": 1,
+            "layout": "layer2",
+            "layer": 2,
+            "crawl": crawl,
+            "summary": {"section_count": len(sections), "manual_count": manual_count},
+            "sections": sections,
+        })
+
+
 def crawl_lemon(root=DEFAULT_LEMON_URL, max_pages=12, max_requests=80, delay=1.0,
                 output: Path | None = None, *, timeout=45.0, retries=2, backoff=1.0,
                 cache_ttl=86_400.0, refresh_cache=False, concurrency=1) -> dict:
@@ -241,18 +462,13 @@ def crawl_lemon(root=DEFAULT_LEMON_URL, max_pages=12, max_requests=80, delay=1.0
     output.parent.mkdir(parents=True, exist_ok=True)
     cache = ROOT / "data" / "raw" / "lemon"
     cache.mkdir(parents=True, exist_ok=True)
-    queue, seen, manuals, errors = [root], set(), [], []
+    writer = Layer2ManifestWriter(output)
+    queue, seen, errors = [root], set(), []
     fetched = cache_hits = stale_cache_hits = retry_count = 0
     pacer = _RequestPacer(delay)
 
-    def write_manifest(complete=False):
-        payload = {
-            "schema_version": 1,
-            "crawl": {"root": root, "complete": complete, "visited": len(seen),
-                      "errors": len(errors)},
-            "manuals": manuals,
-        }
-        output.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    def crawl_state(complete=False) -> dict:
+        return {"root": root, "complete": complete, "visited": len(seen), "errors": len(errors)}
 
     with httpx.Client(headers={"User-Agent": USER_AGENT}, follow_redirects=False) as client:
         robots = RobotFileParser()
@@ -307,14 +523,14 @@ def crawl_lemon(root=DEFAULT_LEMON_URL, max_pages=12, max_requests=80, delay=1.0
             except (ValueError, OSError) as exc:
                 return url, None, [], attempts, cache_state, exc
 
-        while (queue and (max_pages == 0 or len(manuals) < max_pages)
+        while (queue and (max_pages == 0 or len(writer) < max_pages)
                and (max_requests == 0 or len(seen) < max_requests)):
             batch = []
             batch_limit = config.concurrency
             if max_requests:
                 batch_limit = min(batch_limit, max_requests - len(seen))
             if max_pages:
-                batch_limit = min(batch_limit, max_pages - len(manuals))
+                batch_limit = min(batch_limit, max_pages - len(writer))
             while queue and len(batch) < batch_limit:
                 url = queue.pop()
                 if url in seen or not is_crawlable_directory(url, root):
@@ -342,13 +558,11 @@ def crawl_lemon(root=DEFAULT_LEMON_URL, max_pages=12, max_requests=80, delay=1.0
                         errors.append({"url": url, "error": str(warning),
                                        "stale_cache_used": cache_state == "stale"})
                     if page:
-                        manuals.append({"key": url, "title": page.title, "vehicle": asdict(vehicle),
-                                        "language": "en", "source": url, "pages": [asdict(page)]})
+                        writer.add({"key": url, "title": page.title, "vehicle": asdict(vehicle),
+                                    "language": "en", "source": url, "pages": [asdict(page)]},
+                                   crawl_state())
                         total = str(max_pages) if max_pages else "all"
-                        print(f"[{len(manuals)}/{total}] {page.title}", flush=True)
-                        # Keep the visible JSON in sync with progress. This costs more I/O,
-                        # but makes long full-vehicle crawls safely resumable and inspectable.
-                        write_manifest()
+                        print(f"[{len(writer)}/{total}] {page.title}", flush=True)
                     # Lemon overview pages can contain useful text and child directories.
                     # Persist the text above and still traverse every in-scope child.
                     children = [link for link in links
@@ -358,10 +572,11 @@ def crawl_lemon(root=DEFAULT_LEMON_URL, max_pages=12, max_requests=80, delay=1.0
                 if executor:
                     executor.shutdown(wait=True)
     complete = not queue and not errors
-    if manuals:
-        write_manifest(complete)
+    if len(writer):
+        writer.write_index(crawl_state(complete))
+    manifest_path = writer.index_path if writer.index_path.is_file() else output
     report = {"root": root, "complete": complete,
-              "articles": len(manuals), "visited": len(seen), "network_requests": fetched,
+              "articles": len(writer), "visited": len(seen), "network_requests": fetched,
               "retries": retry_count, "cache_hits": cache_hits, "stale_cache_hits": stale_cache_hits,
               "error_rate": round(len(errors) / len(seen), 4) if seen else 0.0,
               "elapsed_seconds": round(time.monotonic() - started, 3),
@@ -370,8 +585,8 @@ def crawl_lemon(root=DEFAULT_LEMON_URL, max_pages=12, max_requests=80, delay=1.0
                            "timeout": config.timeout, "retries": config.retries,
                            "backoff": config.backoff, "cache_ttl": config.cache_ttl,
                            "refresh_cache": config.refresh_cache, "concurrency": config.concurrency},
-              "manifest": str(output)}
+              "manifest": str(manifest_path)}
     (ROOT / "data" / "crawl-report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    if not manuals:
+    if not len(writer):
         raise ValueError("Metin sayfası alınamadı. data/crawl-report.json dosyasını inceleyin.")
     return report
